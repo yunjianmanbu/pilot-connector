@@ -13,6 +13,25 @@ Environment=NODE_ENV=production
 Environment=PORT=8789
 Environment=BIND=127.0.0.1
 Environment=WS_PATH=/connector
+# 通道容量由 capacity.mjs 按本机资源算；下面三项留空（注释掉）就是自动。
+# 显式指定只能往下调，超出预算会被夹回预算值。
+# Environment=MAX_ROOMS=10000
+# Environment=MAX_CONNECTIONS_PER_IP=128
+# 中继自己的内存硬顶（MiB），不会分给同机其它服务。
+# Environment=RELAY_MEMORY_BUDGET_MB=256
+# 满载时按最久未使用（LRU）释放通道，不按天数断连，没有时间阀值。
+# 流量闸门（防大文件传输与滥用）。留空即用 server.mjs 的默认值，启动日志会打印实际生效值：
+#   单帧 1 MiB、每房间 64 MiB/分钟、每来源 128 MiB/分钟、15 秒内不握手就断。
+# 设 0 = 关闭对应维度；自建自用想完整传大文件时把速率闸门放大即可。
+# Environment=RELAY_MAX_FRAME_BYTES=1048576
+# Environment=RELAY_ROOM_MB_PER_MIN=64
+# Environment=RELAY_IP_MB_PER_MIN=128
+# Environment=RELAY_AUTH_TIMEOUT_MS=15000
+# 每进程 fd 上限，只影响中继自己；默认 1024 会把容量压到 170 条通道。
+LimitNOFILE=65535
+# 最后一道闸门：万一内存泄漏，cgroup 杀死中继自己，不拖累同机 nginx / 站点。
+MemoryHigh=256M
+MemoryMax=384M
 ExecStart=/usr/local/bin/node /opt/pilot-connector/server.mjs
 Restart=always
 RestartSec=2

@@ -2,6 +2,7 @@
 import { createServer } from 'node:http'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { WebSocketServer, WebSocket } from 'ws'
+import { planCapacity, describeCapacity } from './capacity.mjs'
 
 /**
  * Pilot cloud connector.
@@ -31,11 +32,54 @@ import { WebSocketServer, WebSocket } from 'ws'
 const PORT = Number(process.env.PORT || 8787)
 const BIND = process.env.BIND || '127.0.0.1'
 const WS_PATH = process.env.WS_PATH || '/connector'
-const MAX_ROOMS = Number(process.env.MAX_ROOMS || 10_000)
+
+// 通道容量按本机 CPU / 空闲内存 / fd 上限算出（见 capacity.mjs）。环境变量只能
+// 往下调：想把上限开得更高，要么换机器，要么给中继单独限内存，不能靠调大数字去
+// 挤同机的 nginx、站点与 SSH。
+const CAPACITY = planCapacity({
+  requestedRooms: process.env.MAX_ROOMS,
+  requestedPerIp: process.env.MAX_CONNECTIONS_PER_IP,
+  memoryBudgetMiB: process.env.RELAY_MEMORY_BUDGET_MB,
+})
+const MAX_ROOMS = CAPACITY.maxRooms
+// 通道不按时间断：没有「挂着几天就清掉」的定时器，一条连接只要对端还在连就一直留着。
+// 只有真的没有空位时才释放，并且挑「最久没有业务往来」的那条（见 evictLeastRecentlyUsedRooms）。
+// 心跳只证明 socket 活着，不刷新使用时间：一条挂着很久没转发过一帧的通道算最久未用。
 const MAX_PHONES_PER_ROOM = 4
-const MAX_FRAME_BYTES = 1024 * 1024
-const MAX_MESSAGES_PER_MINUTE = 900
+// 单帧上限与桌面端 BRIDGE_MAX_FRAME_BYTES（1 MiB）对齐：手机端文件传输按 128 KiB
+// 分片（pilot-link/lib/files.js 的 FILE_CHUNK_SIZE），base64 后约 175 KiB，所以 1 MiB
+// 覆盖正常业务，更大的单帧不是这个协议该承担的。ws 层用 maxPayload 兜底，应用层再判
+// 一次是为了能给出 4010 与可读原因，而不是让对端看到无声的 1009。环境变量只能往下调。
+const MAX_FRAME_BYTES = readNumberEnv(process.env.RELAY_MAX_FRAME_BYTES, 1024 * 1024, {
+  min: 16 * 1024,
+})
+// 每连接每分钟帧数，0 = 关闭这一道（同分钟的字节闸门仍然生效）。
+// 默认 900 是按手机端同步消息的节奏定的；远程桌面回落到中继时每帧都是一帧，
+// 远高于这个节奏，自建者要跑这类用法需要显式调大。
+const MAX_MESSAGES_PER_MINUTE = readNumberEnv(process.env.RELAY_MAX_MESSAGES_PER_MINUTE, 900, {
+  allowOff: true,
+})
 const PENDING_PHONE_MS = 90_000
+
+// ---- 流量闸门：限制大文件传输 ----
+// 单帧上限拦不住「把大文件切成一万个小帧」。真正约束大文件传输的是每分钟字节数，
+// 房间与来源两个维度同时生效，取先到者：
+//   - 每房间 64 MiB/分钟（约 1 MiB/s）：100 MB 文件约 1.6 分钟，传照片/备份够用；
+//   - 每来源地址 128 MiB/分钟（约 2 MiB/s）：一间办公室共用一个出口时，恶意一方
+//     最多吃 2 MiB/s，打不满服务器带宽，也不会把同机其他服务挤掉。
+// 0 = 关闭该维度（自建者自己承担）。
+const BANDWIDTH_WINDOW_MS = 60_000
+const ROOM_BYTES_PER_WINDOW = readMiBPerWindowEnv(process.env.RELAY_ROOM_MB_PER_MIN, 64)
+const IP_BYTES_PER_WINDOW = readMiBPerWindowEnv(process.env.RELAY_IP_MB_PER_MIN, 128)
+// host 离线时暂存的控制帧也要有字节上限：32 帧 × 1 MiB 曾是单房间 32 MiB 的内存开口。
+const MAX_PENDING_BYTES = 256 * 1024
+// 连上却不握手的连接只占 fd：15 秒内没有 relay.hello 就断。nginx 那侧读超时是 3600s，
+// 挡不住这种「只连不说」的占位。0 = 关闭。
+const AUTH_TIMEOUT_MS = readNumberEnv(process.env.RELAY_AUTH_TIMEOUT_MS, 15_000, { allowOff: true })
+// 同一来源在一个窗口里累计 5 次越界就暂停接入 30 分钟：脚本反复调参不该持续打满闸门，
+// 误伤的正常用户最多等一个窗口。
+const ABUSE_HITS_TO_BAN = 5
+const BAN_MS = 30 * 60_000
 // A desktop relay socket can drop for a second or two without the desktop
 // itself going away. Keep phone sockets alive for a short grace period so a
 // transient host reconnect does not show up as "电脑已离线" on every phone.
@@ -50,7 +94,10 @@ const HEARTBEAT_MS = 25_000
 // Mobile links regularly miss a single pong. Terminating on the first miss
 // looks like a random disconnect on the phone; tolerate a few in a row.
 const HEARTBEAT_MISS_LIMIT = 3
-const ROOM_RE = /^[A-Za-z0-9_-]{16,128}$/
+const ROOM_RE = /^(?:[A-Za-z0-9_-]{16,128}|\d{9})$/
+// 9 位数字房间专供桌面端「唯一码直连」：手机只持有唯一码（= 房间名），
+// 房间密钥由电脑端私有，所以允许 phone 用唯一码本身作 key 免密加入。
+const CODE_ROOM_RE = /^\d{9}$/
 const KEY_RE = /^[A-Za-z0-9_-]{22,128}$/
 const ID_RE = /^[A-Za-z0-9_-]{8,80}$/
 // `id:secret`. The id names a device or a household so one code can be revoked
@@ -61,11 +108,11 @@ const ACCESS_KEY_RE = /^([A-Za-z0-9_-]{1,32}):([A-Za-z0-9_-]{16,128})$/
 // The connector never reads frame payloads, so an operator's only levers are
 // connection accounting and a static blocklist. That is a deliberate limit:
 // investigating what a source was transferring would break the blind-relay
-// promise for every other user. MAX_CONNECTIONS_PER_IP=0 disables the cap;
-// 64 is generous for a household or a small office behind one NAT.
-const MAX_CONNECTIONS_PER_IP = Number(process.env.MAX_CONNECTIONS_PER_IP ?? 64)
-const IP_CONNECTION_LIMIT =
-  Number.isFinite(MAX_CONNECTIONS_PER_IP) && MAX_CONNECTIONS_PER_IP > 0 ? MAX_CONNECTIONS_PER_IP : 0
+// promise for every other user. MAX_CONNECTIONS_PER_IP=0 disables the cap.
+// 默认值由 capacity.mjs 按本机资源给出（64..512）：一台电脑加几部手机只需要
+// 个位数，给到上百是为了让整间办公室共用出口 IP 时，后连的设备不会把先连的挤掉。
+const MAX_CONNECTIONS_PER_IP = CAPACITY.maxPerIp
+const IP_CONNECTION_LIMIT = MAX_CONNECTIONS_PER_IP > 0 ? MAX_CONNECTIONS_PER_IP : 0
 const BLOCKED_IPS = new Set(
   String(process.env.RELAY_BLOCK_IPS || '')
     .split(',')
@@ -73,6 +120,9 @@ const BLOCKED_IPS = new Set(
     .filter(Boolean)
 )
 const ipConnections = new Map()
+// 每个来源地址当前窗口的字节数与越界次数。键只在有流量时存在，心跳里清理过期项。
+const sourceBudget = new Map()
+const abuseStats = { bandwidth: 0, banned: 0, authTimeout: 0, pendingDropped: 0 }
 
 // ---- L1 admission ----
 // Deliberately weak and deliberately simple: one shared code per device group,
@@ -86,6 +136,27 @@ const ANONYMOUS_LOG_INTERVAL_MS = 60_000
 let lastAnonymousLogAt = 0
 
 const rooms = new Map()
+// 满载淘汰的累计计数，只出现在 /healthz 与日志里，不保留任何房间标识。
+const capacityStats = { evictedRooms: 0, evictedSockets: 0 }
+
+/**
+ * 读一个数值型环境变量：未设或非法时回落默认值；allowOff 时显式 0 表示关闭该闸门。
+ * 不能直接 `Number(raw) * scale`：未设时 Number(undefined) 是 NaN，乘出来的 0 会被当成
+ * 「已关闭」，于是闸门静默变成「任何帧都超限」——这个错误实际发生过。
+ */
+function readNumberEnv(raw, fallback, { min = 1, allowOff = false } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return fallback
+  if (n === 0) return allowOff ? 0 : fallback
+  return Math.max(min, Math.floor(n))
+}
+
+/** 以 MiB/分钟读闸门，返回每窗口字节数；0 = 关闭该闸门。 */
+function readMiBPerWindowEnv(raw, fallbackMiB) {
+  const mib = readNumberEnv(raw, fallbackMiB, { min: 1, allowOff: true })
+  return mib === 0 ? 0 : mib * 1024 * 1024
+}
 
 function parseFlag(value) {
   const text = String(value ?? '').trim().toLowerCase()
@@ -156,11 +227,85 @@ function releaseIpSlot(ip) {
   else ipConnections.delete(ip)
 }
 
+/** 归还一条已建 WebSocket 的来源槽位，保证只归还一次（淘汰与正常断开都会走到）。 */
+function releaseSocketSlot(socket) {
+  if (!socket || socket.slotReleased) return
+  socket.slotReleased = true
+  releaseIpSlot(socket.clientIp)
+}
+
 function safeEqual(left, right) {
   const a = Buffer.from(String(left), 'utf8')
   const b = Buffer.from(String(right), 'utf8')
   if (a.length !== b.length) return false
   return timingSafeEqual(a, b)
+}
+
+/** 取（或滚动）一个来源的当前计费窗口。 */
+function sourceWindow(ip, now = Date.now()) {
+  let entry = sourceBudget.get(ip)
+  if (!entry) {
+    entry = { start: now, bytes: 0, hits: 0, bannedUntil: 0 }
+    sourceBudget.set(ip, entry)
+    return entry
+  }
+  if (now - entry.start >= BANDWIDTH_WINDOW_MS) {
+    entry.start = now
+    entry.bytes = 0
+    entry.hits = 0
+  }
+  return entry
+}
+
+function isBanned(ip, now = Date.now()) {
+  const entry = sourceBudget.get(ip)
+  return Boolean(entry && entry.bannedUntil > now)
+}
+
+/** /healthz 用：当前被暂停接入的来源个数。 */
+function countBannedSources(now = Date.now()) {
+  let count = 0
+  for (const entry of sourceBudget.values()) {
+    if (entry.bannedUntil > now) count += 1
+  }
+  return count
+}
+
+/**
+ * 给一帧计费，越界返回 'room' | 'ip'，正常返回 ''。
+ * 越界只记一次违规（随后调用方立刻断开这条连接），所以一个连接反复超限会累加
+ * hits，而正常用户偶发一次不会；累计到 ABUSE_HITS_TO_BAN 就临时封这个来源。
+ */
+function chargeBandwidth(socket, room, bytes, now = Date.now()) {
+  if (!(bytes > 0)) return ''
+  let over = ''
+  if (ROOM_BYTES_PER_WINDOW && room) {
+    if (!room.bytesStart || now - room.bytesStart >= BANDWIDTH_WINDOW_MS) {
+      room.bytesStart = now
+      room.bytesUsed = 0
+    }
+    room.bytesUsed = (room.bytesUsed || 0) + bytes
+    if (room.bytesUsed > ROOM_BYTES_PER_WINDOW) over = 'room'
+  }
+  if (IP_BYTES_PER_WINDOW && socket.clientIp) {
+    const entry = sourceWindow(socket.clientIp, now)
+    entry.bytes += bytes
+    if (entry.bytes > IP_BYTES_PER_WINDOW && !over) over = 'ip'
+  }
+  if (!over) return ''
+  abuseStats.bandwidth += 1
+  if (!socket.clientIp) return over
+  const entry = sourceWindow(socket.clientIp, now)
+  entry.hits += 1
+  if (entry.hits >= ABUSE_HITS_TO_BAN && entry.bannedUntil <= now) {
+    entry.bannedUntil = now + BAN_MS
+    abuseStats.banned += 1
+    console.warn(
+      `[pilot-connector] 来源 ${socket.clientIp} 在一个窗口内 ${entry.hits} 次超出流量上限，` +
+        `暂停接入 ${Math.round(BAN_MS / 60_000)} 分钟`
+    )
+  }
+  return over
 }
 
 /**
@@ -247,13 +392,16 @@ function closeSocket(socket, code, reason) {
   }
 }
 
-function reject(socket, message, fatal = true) {
+function reject(socket, message, code = 4009, fatal = true) {
   send(socket, { type: 'relay.error', message: String(message).slice(0, 200), fatal })
-  closeSocket(socket, 4009, message)
+  closeSocket(socket, code, message)
 }
 
 function createRoom(roomId, key) {
+  // 满载时才腾位置：释放最久没有业务往来的房间，释放不出来才真的判满。
+  if (rooms.size >= MAX_ROOMS) evictLeastRecentlyUsedRooms(rooms.size - MAX_ROOMS + 1)
   if (rooms.size >= MAX_ROOMS) return null
+  const now = Date.now()
   const room = {
     id: roomId,
     key,
@@ -263,11 +411,19 @@ function createRoom(roomId, key) {
     hostInstance: '',
     hostGraceTimer: null,
     pending: [],
+    pendingBytes: 0,
     phones: new Map(),
-    createdAt: Date.now(),
+    createdAt: now,
+    // 最后一次业务帧（不是心跳）的时间；满载淘汰只看这个。
+    lastActiveAt: now,
   }
   rooms.set(roomId, room)
   return room
+}
+
+function clearPending(room) {
+  room.pending.length = 0
+  room.pendingBytes = 0
 }
 
 function clearHostGrace(room) {
@@ -278,9 +434,99 @@ function clearHostGrace(room) {
 function deleteRoomIfEmpty(room) {
   if (!room.host && room.phones.size === 0 && rooms.get(room.id) === room) {
     clearHostGrace(room)
-    room.pending = []
+    clearPending(room)
     rooms.delete(room.id)
   }
+}
+
+function touchRoom(room) {
+  if (room) room.lastActiveAt = Date.now()
+}
+
+const EVICT_MESSAGE = '通道已满，这条连接是最久未使用的，已释放，请重新连接'
+
+/** 关掉一个房间和它两端的 socket。只清本进程内存里的记录，不落盘、不记房间标识。 */
+function evictRoom(room, message) {
+  if (rooms.get(room.id) !== room) return false
+  clearHostGrace(room)
+  const text = String(message || EVICT_MESSAGE).slice(0, 120)
+  for (const phone of room.phones.values()) {
+    clearTimeout(phone.pendingTimer)
+    send(phone.socket, { type: 'relay.error', message: text })
+    closeSocket(phone.socket, 4006, text)
+  }
+  room.phones.clear()
+  clearPending(room)
+  if (room.host) {
+    const host = room.host
+    room.host = null
+    send(host, { type: 'relay.error', message: text })
+    closeSocket(host, 4006, text)
+  }
+  rooms.delete(room.id)
+  return true
+}
+
+/**
+ * 满载时按「最久没有业务往来」腾位置，返回释放了几个房间。
+ *
+ * 这里没有时间阈值：一条通道挂多久都保留，只在真的没空位时才动它，而且先挑
+ * `lastActiveAt` 最早的那条——刚建立、刚转发过帧的排到后面，不会被优先拆掉。
+ * 容量上限本身仍由 capacity.mjs 按本机资源算出。
+ */
+function evictLeastRecentlyUsedRooms(need = 1) {
+  const count = Math.min(Math.max(0, Math.trunc(need)), rooms.size)
+  if (count === 0) return 0
+  const targets = [...rooms.values()]
+    .sort((left, right) => (left.lastActiveAt || 0) - (right.lastActiveAt || 0))
+    .slice(0, count)
+  let evicted = 0
+  for (const room of targets) {
+    if (evictRoom(room, EVICT_MESSAGE)) evicted += 1
+  }
+  if (evicted > 0) {
+    capacityStats.evictedRooms += evicted
+    console.log(
+      `pilot-connector has no free room: released ${evicted} least-recently-used channel(s) to admit a new one`
+    )
+  }
+  return evicted
+}
+
+/**
+ * 单个来源地址满载时，按同样规则释放它名下最久未用的连接，再决定要不要拒绝。
+ * 不按时间筛：这个地址开了几年也一样，只要占满上限就先让出最久没用过的那条。
+ */
+function evictLeastRecentlyUsedSocketsForIp(ip, need = 1) {
+  const count = Math.max(1, Math.trunc(need))
+  const candidates = []
+  for (const socket of wss.clients) {
+    if (socket.clientIp !== ip) continue
+    candidates.push(socket)
+  }
+  if (candidates.length === 0) return 0
+  candidates.sort(
+    (left, right) => (left.lastActiveAt || 0) - (right.lastActiveAt || 0)
+  )
+  let evicted = 0
+  for (const socket of candidates) {
+    if (evicted >= count) break
+    try {
+      socket.terminate()
+    } catch {
+      // ignore
+    }
+    // 直接归还槽位：close 事件是异步的，等它就接不住这一条新连接了。
+    releaseSocketSlot(socket)
+    evicted += 1
+  }
+  if (evicted > 0) {
+    capacityStats.evictedSockets += evicted
+    console.log(
+      `pilot-connector released ${evicted} least-recently-used socket(s) to admit a new one`
+    )
+  }
+  return evicted
 }
 
 function resetPhones(room, message) {
@@ -291,13 +537,15 @@ function resetPhones(room, message) {
     closeSocket(phone.socket, 4001, text)
   }
   room.phones.clear()
-  room.pending = []
+  clearPending(room)
 }
 
 function flushPending(room) {
   if (!room.host) return
+  // 先摘掉数组再清计数：clearPending 会把它清空，直接传引用会一帧都发不出去。
   const pending = room.pending
   room.pending = []
+  room.pendingBytes = 0
   for (const item of pending) {
     if (!room.phones.has(item.cid)) continue
     send(room.host, { type: 'relay.frame', cid: item.cid, data: item.data })
@@ -334,6 +582,7 @@ function attachPhone(room, socket) {
   socket.cid = phone.cid
   socket.room = room
   socket.role = 'phone'
+  touchRoom(room)
   send(socket, { type: 'relay.ready', role: 'phone', protocol: 1 })
   hostPeerOpen(room, phone)
   return phone
@@ -356,6 +605,7 @@ function attachHost(room, socket, hostInstance) {
   room.hostInstance = hostInstance
   socket.room = room
   socket.role = 'host'
+  touchRoom(room)
   send(socket, { type: 'relay.ready', role: 'host', protocol: 1 })
   if (!hadPhones) return
   if (!sameDesktop) {
@@ -381,29 +631,52 @@ function handleHello(socket, frame) {
     return
   }
   if (!authorize(socket, frame.access)) return
-  if (typeof key !== 'string' || !KEY_RE.test(key)) {
+  const codeRoom = CODE_ROOM_RE.test(roomId)
+  const hostInstance =
+    role === 'host' && typeof frame.hostInstance === 'string' && ID_RE.test(frame.hostInstance)
+      ? frame.hostInstance
+      : ''
+  const codePhone = role === 'phone' && codeRoom && key === roomId
+  if (!codePhone && (typeof key !== 'string' || !KEY_RE.test(key))) {
     reject(socket, '连接器房间密钥不正确')
     return
   }
+  // 唯一码房间的 host 必须带本进程实例标识：中继靠它区分「同一台电脑的
+  // relay-socket 重连」（允许替换旧 socket）与「另一个声称是 host 的连接」。
+  if (role === 'host' && codeRoom && !hostInstance) {
+    reject(socket, '连接器主机标识不正确')
+    return
+  }
   let room = rooms.get(roomId)
-  if (room && room.key !== key) {
+  // 已有电脑在线时，只允许同一桌面实例重连替换。否则任何拿到唯一码的人用
+  // 任意密钥发 relay.hello 就能踢掉真正在服务的电脑（对方还会收到 fatal
+  // 错误并停止重连），等于凭唯一码把已建立的连接打断。这里 fatal=false，
+  // 让被拒的一方自行退避，现有连接不受影响。
+  if (room && role === 'host' && codeRoom && room.host && room.hostInstance !== hostInstance) {
+    reject(socket, '这个通道已有电脑在连接', 4009, false)
+    return
+  }
+  // 手机先到、电脑后到：空密钥占位房间由持真密钥的 host 认领。
+  if (room && role === 'host' && !room.key && typeof key === 'string' && KEY_RE.test(key)) {
+    room.key = key
+  }
+  if (room && !codePhone && room.key !== key) {
     reject(socket, '连接器房间密钥不匹配')
     return
   }
   if (!room) {
-    room = createRoom(roomId, key)
+    room = createRoom(roomId, codePhone ? '' : key)
     if (!room) {
-      reject(socket, '连接器繁忙，请稍后重试')
+      // fatal=false：满载是暂时的，客户端应退避后重试，而不是永久停掉中继。
+      reject(socket, '连接器繁忙，请稍后重试', 4009, false)
       return
     }
   }
   socket.authed = true
+  clearTimeout(socket.authTimer)
+  socket.authTimer = null
   if (role === 'host') {
-    const instance =
-      typeof frame.hostInstance === 'string' && ID_RE.test(frame.hostInstance)
-        ? frame.hostInstance
-        : ''
-    attachHost(room, socket, instance)
+    attachHost(room, socket, hostInstance)
   } else {
     const phone = attachPhone(room, socket)
     if (phone) {
@@ -417,6 +690,7 @@ function handlePhoneFrame(socket, frame) {
   if (!room || socket.role !== 'phone') return
   const data = frame.data
   if (!data || typeof data !== 'object' || Array.isArray(data)) return
+  touchRoom(room)
   if (!room.host) {
     // Keep the phone link alive while the host reconnects. The phone's own
     // app-level ping is answered here; the relay only echoes liveness, never
@@ -425,11 +699,18 @@ function handlePhoneFrame(socket, frame) {
       send(socket, { type: 'pong', t: Date.now() })
       return
     }
-    if (
-      (data.type === 'hello' || data.type === 'hello.proof' || data.type === 'pair.join') &&
-      room.pending.length < MAX_PENDING_FRAMES
-    ) {
-      room.pending.push({ cid: socket.cid, data, at: Date.now() })
+    if (data.type === 'hello' || data.type === 'hello.proof' || data.type === 'pair.join') {
+      // 控制帧也吃内存：host 离线时暂存的是完整 data，所以除了条数还要卡字节。
+      const size = Buffer.byteLength(JSON.stringify(data))
+      if (
+        room.pending.length < MAX_PENDING_FRAMES &&
+        (room.pendingBytes || 0) + size <= MAX_PENDING_BYTES
+      ) {
+        room.pending.push({ cid: socket.cid, data, at: Date.now() })
+        room.pendingBytes = (room.pendingBytes || 0) + size
+      } else {
+        abuseStats.pendingDropped += 1
+      }
     }
     return
   }
@@ -443,6 +724,7 @@ function handleHostFrame(socket, frame) {
   if (typeof cid !== 'string' || !ID_RE.test(cid)) return
   const phone = room.phones.get(cid)
   if (!phone) return
+  touchRoom(room)
   if (frame.type === 'relay.send') {
     const data = frame.data
     if (!data || typeof data !== 'object' || Array.isArray(data)) return
@@ -468,8 +750,27 @@ function handleMessage(socket, raw) {
     socket.rateCount = 0
   }
   socket.rateCount += 1
-  if (socket.rateCount > MAX_MESSAGES_PER_MINUTE) {
+  if (MAX_MESSAGES_PER_MINUTE > 0 && socket.rateCount > MAX_MESSAGES_PER_MINUTE) {
     closeSocket(socket, 4008, 'rate limit')
+    return
+  }
+  // 大文件限制的最后一道：单帧在 maxPayload 内，一分钟也能发出上百 MiB。
+  const frameBytes = typeof raw === 'string' ? Buffer.byteLength(raw) : raw.length
+  const overBudget = chargeBandwidth(socket, socket.room, frameBytes)
+  if (overBudget) {
+    const budgetMiB = Math.round(
+      (overBudget === 'ip' ? IP_BYTES_PER_WINDOW : ROOM_BYTES_PER_WINDOW) / 1024 / 1024
+    )
+    reject(
+      socket,
+      overBudget === 'ip'
+        ? `这个网络地址的中继流量已超过每分钟 ${budgetMiB} MiB，请稍后重试或改用局域网直连`
+        : `这条通道的中继流量已超过每分钟 ${budgetMiB} MiB，大文件请走局域网直连`,
+      4010,
+      // fatal=false：限速是按分钟窗口算的，下一分钟就恢复。若标成致命，
+      // 桌面端会 stopped=true 再也不重连，用户必须手动重启手机连接才能恢复。
+      false
+    )
     return
   }
   let frame
@@ -515,7 +816,7 @@ function handleClose(socket) {
     if (room.host !== socket) return
     room.host = null
     if (room.phones.size === 0) {
-      room.pending = []
+      clearPending(room)
       deleteRoomIfEmpty(room)
       return
     }
@@ -547,12 +848,40 @@ const server = createServer((request, response) => {
     response.end()
     return
   }
+  // 公开的容量快照：只回答「这台中继还能开多少条通道」。客户端（桌面端的中继
+  // 选择、官网状态页）用它显示空闲位数，所以默认不鉴权、允许跨域。
+  // RSS、abuse、access 这些运营数据留在 /healthz，只给运维在那台机器上看——
+  // 把它们一起公开，等于把「谁在被封、几点有人在配对」交给任何扫描器。
+  if (request.method === 'GET' && pathname === '/capacity') {
+    const text = JSON.stringify({
+      ok: true,
+      app: 'pilot-connector',
+      rooms: rooms.size,
+      maxRooms: MAX_ROOMS,
+      free: Math.max(0, MAX_ROOMS - rooms.size),
+      updatedAt: new Date().toISOString(),
+    })
+    response.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(text),
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff',
+    })
+    response.end(text)
+    return
+  }
+
   if (request.method === 'GET' && pathname === '/healthz') {
     let hosts = 0
     let phones = 0
+    let oldestIdleMs = 0
+    const now = Date.now()
     for (const room of rooms.values()) {
       if (room.host) hosts += 1
       phones += room.phones.size
+      const idle = now - room.lastActiveAt
+      if (idle > oldestIdleMs) oldestIdleMs = idle
     }
     json(response, 200, {
       ok: true,
@@ -562,6 +891,38 @@ const server = createServer((request, response) => {
       phones,
       sources: ipConnections.size,
       blockedSources: BLOCKED_IPS.size,
+      capacity: {
+        maxRooms: MAX_ROOMS,
+        maxPerIp: IP_CONNECTION_LIMIT,
+        // 满载策略只有一种：按最久未使用释放，没有时间阈值。
+        evictPolicy: 'lru',
+        memoryBudgetMiB: CAPACITY.memoryBudgetMiB,
+        fdBudget: CAPACITY.fdBudget,
+        oldestIdleMs,
+        clamped: CAPACITY.clamped,
+        // 运维核对「开了多少通道、吃了多少内存」靠这两个数，不用登机器看 ps。
+        perRoomBytes: CAPACITY.perRoomBytes,
+        rssMiB: Math.round(process.memoryUsage().rss / 1024 / 1024),
+        heapUsedMiB: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
+      },
+      evicted: {
+        rooms: capacityStats.evictedRooms,
+        sockets: capacityStats.evictedSockets,
+      },
+      policy: {
+        maxFrameBytes: MAX_FRAME_BYTES,
+        roomMiBPerMinute: ROOM_BYTES_PER_WINDOW ? Math.round(ROOM_BYTES_PER_WINDOW / 1024 / 1024) : 0,
+        sourceMiBPerMinute: IP_BYTES_PER_WINDOW
+          ? Math.round(IP_BYTES_PER_WINDOW / 1024 / 1024)
+          : 0,
+        messagesPerMinute: MAX_MESSAGES_PER_MINUTE,
+        pendingBytes: MAX_PENDING_BYTES,
+        authTimeoutMs: AUTH_TIMEOUT_MS,
+      },
+      abuse: {
+        ...abuseStats,
+        bannedSources: countBannedSources(),
+      },
       access: {
         strict: ACCESS_STRICT,
         codes: ACCESS_KEYS.size,
@@ -599,11 +960,20 @@ server.on('upgrade', (request, socket, head) => {
     socket.destroy()
     return
   }
+  // 封禁在 upgrade 阶段就断，不建 WebSocket：反复重连的脚本连解析一帧的机会都没有。
+  if (isBanned(ip)) {
+    socket.destroy()
+    return
+  }
   // handleUpgrade invokes its callback synchronously, so the slot checked here
   // is taken before the next upgrade event is processed.
   if (!takeIpSlot(ip)) {
-    socket.destroy()
-    return
+    // 满载时先腾位置：释放这个地址名下最久未用的连接，仍然满才拒绝。
+    evictLeastRecentlyUsedSocketsForIp(ip)
+    if (!takeIpSlot(ip)) {
+      socket.destroy()
+      return
+    }
   }
   // A handshake ws rejects (missing Sec-WebSocket-Key, wrong version, ...) is
   // aborted by destroying the raw socket, and no WebSocket is ever created, so
@@ -624,6 +994,15 @@ wss.on('connection', (socket) => {
   socket.isAlive = true
   socket.missedHeartbeats = 0
   socket.authed = false
+  socket.lastActiveAt = Date.now()
+  if (AUTH_TIMEOUT_MS) {
+    socket.authTimer = setTimeout(() => {
+      if (socket.authed) return
+      abuseStats.authTimeout += 1
+      reject(socket, '连接器握手超时，请重试', 4008)
+    }, AUTH_TIMEOUT_MS)
+    socket.authTimer.unref?.()
+  }
   socket.on('pong', () => {
     socket.isAlive = true
     socket.missedHeartbeats = 0
@@ -631,6 +1010,8 @@ wss.on('connection', (socket) => {
   socket.on('message', (raw) => {
     socket.isAlive = true
     socket.missedHeartbeats = 0
+    // 心跳（ws ping/pong）只证明 socket 活着；这里记的是应用层帧，满载淘汰看它。
+    socket.lastActiveAt = Date.now()
     try {
       handleMessage(socket, raw)
     } catch {
@@ -638,7 +1019,8 @@ wss.on('connection', (socket) => {
     }
   })
   socket.on('close', () => {
-    releaseIpSlot(socket.clientIp)
+    clearTimeout(socket.authTimer)
+    releaseSocketSlot(socket)
     try {
       handleClose(socket)
     } catch {
@@ -668,6 +1050,13 @@ const heartbeat = setInterval(() => {
       // ignore
     }
   }
+  // 顺带清理来源计费表：窗口过期且封禁已解除的条目没有保留价值。
+  const now = Date.now()
+  for (const [sourceIp, entry] of sourceBudget) {
+    if (entry.bannedUntil <= now && now - entry.start >= BANDWIDTH_WINDOW_MS) {
+      sourceBudget.delete(sourceIp)
+    }
+  }
 }, HEARTBEAT_MS)
 heartbeat.unref?.()
 
@@ -690,4 +1079,22 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 
 server.listen(PORT, BIND, () => {
   console.log(`pilot-connector listening on ${BIND}:${PORT}${WS_PATH}`)
+  console.log(`pilot-connector ${describeCapacity(CAPACITY)}`)
+  console.log(
+    `pilot-connector policy frame=${Math.round(MAX_FRAME_BYTES / 1024)}KiB ` +
+      `room=${ROOM_BYTES_PER_WINDOW ? Math.round(ROOM_BYTES_PER_WINDOW / 1024 / 1024) + 'MiB/min' : 'off'} ` +
+      `source=${IP_BYTES_PER_WINDOW ? Math.round(IP_BYTES_PER_WINDOW / 1024 / 1024) + 'MiB/min' : 'off'} ` +
+      `msg=${MAX_MESSAGES_PER_MINUTE || 'off'} ` +
+      `pending=${Math.round(MAX_PENDING_BYTES / 1024)}KiB auth=${AUTH_TIMEOUT_MS ? AUTH_TIMEOUT_MS + 'ms' : 'off'}`
+  )
+  if (CAPACITY.clamped.rooms) {
+    console.log(
+      `  注意：MAX_ROOMS=${CAPACITY.requestedRooms} 超过本机预算 ${CAPACITY.maxRooms}，已按预算生效`
+    )
+  }
+  if (CAPACITY.clamped.perIp) {
+    console.log(
+      `  注意：MAX_CONNECTIONS_PER_IP=${CAPACITY.requestedPerIp} 超过房间上限，已夹到 ${CAPACITY.maxPerIp}`
+    )
+  }
 })

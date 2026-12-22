@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="${PILOT_CONNECTOR_VERSION:-0.2.3}"
+VERSION="${PILOT_CONNECTOR_VERSION:-0.5.0}"
 BASE_URL="${PILOT_CONNECTOR_BASE_URL:-https://download.medpilot.cc/pilot/connector}"
 NODE_VERSION="${NODE_VERSION:-22.12.0}"
 NODE_MIRROR="${NODE_MIRROR:-https://nodejs.org/dist}"
@@ -23,8 +23,18 @@ WS_PATH="${WS_PATH:-}"
 # 空值 = 自动生成一条 home:<32 位十六进制> 准入码。
 ACCESS_KEYS="${RELAY_ACCESS_KEYS:-}"
 ACCESS_STRICT="${RELAY_ACCESS_STRICT:-0}"
-MAX_CONNECTIONS_PER_IP="${MAX_CONNECTIONS_PER_IP:-12}"
-MAX_ROOMS="${MAX_ROOMS:-500}"
+# 留空 = 由 capacity.mjs 按本机 CPU / 空闲内存 / fd 上限算出；显式指定只能往下调。
+MAX_CONNECTIONS_PER_IP="${MAX_CONNECTIONS_PER_IP:-}"
+MAX_ROOMS="${MAX_ROOMS:-}"
+# 中继自己的内存硬顶（MiB）。留空 = 空闲内存的 20%，封顶 512；显式设置不会影响同机其它服务。
+RELAY_MEMORY_BUDGET_MB="${RELAY_MEMORY_BUDGET_MB:-}"
+# 流量闸门：防大文件传输与滥用。留空 = 用 server.mjs 的默认（1 MiB 单帧、64 MiB/分钟
+# 每房间、128 MiB/分钟每来源、15 秒握手超时）。显式设 0 = 关闭该维度。
+RELAY_MAX_FRAME_BYTES="${RELAY_MAX_FRAME_BYTES:-}"
+RELAY_ROOM_MB_PER_MIN="${RELAY_ROOM_MB_PER_MIN:-}"
+RELAY_IP_MB_PER_MIN="${RELAY_IP_MB_PER_MIN:-}"
+RELAY_AUTH_TIMEOUT_MS="${RELAY_AUTH_TIMEOUT_MS:-}"
+RELAY_MAX_MESSAGES_PER_MINUTE="${RELAY_MAX_MESSAGES_PER_MINUTE:-}"
 DOMAIN=""
 EMAIL=""
 SETUP_NGINX=1
@@ -38,7 +48,7 @@ usage() {
   --port <端口>     中继器监听端口（默认 8789）
   --bind <地址>     监听地址（默认 127.0.0.1，建议只监听回环）
   --dir <目录>      安装目录（默认 /opt/pilot-connector）
-  --version <版本>  中继器版本（默认 0.2.3）
+  --version <版本>  中继器版本（默认 0.4.0）
   --path <路径>     WebSocket 路径（默认自动生成 /c/<32 位十六进制>）
   --access-key <id:secret>  准入码（默认自动生成 home:<随机值>，可逗号分隔多条）
   --strict          强制要求准入码；不加则只记录不拦截（便于灰度）
@@ -49,8 +59,15 @@ usage() {
   NODE_VERSION     需要安装的 Node.js 版本（默认 22.12.0）
   NODE_MIRROR      Node.js 下载镜像（默认 https://nodejs.org/dist）
   PILOT_CONNECTOR_BASE_URL  安装包与校验文件所在目录
-  RELAY_ACCESS_KEYS / RELAY_ACCESS_STRICT / MAX_CONNECTIONS_PER_IP / MAX_ROOMS
+  RELAY_ACCESS_KEYS / RELAY_ACCESS_STRICT
                    与上面同名命令行参数等价，直接写进 systemd 环境变量
+  MAX_ROOMS / MAX_CONNECTIONS_PER_IP / RELAY_MEMORY_BUDGET_MB
+                   通道容量。默认按本机资源自动算（见 README「通道容量」），
+                   显式只能往下调；满载时按最久未使用（LRU）释放，不按天数断连
+  RELAY_MAX_FRAME_BYTES / RELAY_ROOM_MB_PER_MIN / RELAY_IP_MB_PER_MIN / RELAY_AUTH_TIMEOUT_MS
+  RELAY_MAX_MESSAGES_PER_MINUTE
+                   流量闸门。默认 1 MiB 单帧、每房间 64 MiB/分钟、每来源 128 MiB/分钟、
+                   15 秒内不握手就断、每连接 900 帧/分钟；设 0 关闭对应维度（见 README「流量闸门」）
 EOF
 }
 
@@ -244,6 +261,22 @@ tar -xzf "${TEMP_DIR}/${PACKAGE}" -C "${INSTALL_DIR}" --strip-components=1
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
 
 NODE_BIN="$(command -v node)"
+# 只有运维显式给了值才写进 unit：空值交给 capacity.mjs 按本机资源算。
+CAPACITY_ENV=""
+for pair in "MAX_ROOMS=${MAX_ROOMS}" "MAX_CONNECTIONS_PER_IP=${MAX_CONNECTIONS_PER_IP}" \
+  "RELAY_MEMORY_BUDGET_MB=${RELAY_MEMORY_BUDGET_MB}"; do
+  [ -n "${pair#*=}" ] && CAPACITY_ENV="${CAPACITY_ENV}Environment=${pair}"$'\n'
+done
+# 满载策略固定为 LRU，没有天数阀值，unit 里不再写 RELAY_STALE_DAYS。
+# 流量闸门同理：只有显式值才写进 unit，否则由 server.mjs 用默认值并在启动日志打印。
+POLICY_ENV=""
+for pair in "RELAY_MAX_FRAME_BYTES=${RELAY_MAX_FRAME_BYTES}" \
+  "RELAY_ROOM_MB_PER_MIN=${RELAY_ROOM_MB_PER_MIN}" \
+  "RELAY_IP_MB_PER_MIN=${RELAY_IP_MB_PER_MIN}" \
+  "RELAY_AUTH_TIMEOUT_MS=${RELAY_AUTH_TIMEOUT_MS}" \
+  "RELAY_MAX_MESSAGES_PER_MINUTE=${RELAY_MAX_MESSAGES_PER_MINUTE}"; do
+  [ -n "${pair#*=}" ] && POLICY_ENV="${POLICY_ENV}Environment=${pair}"$'\n'
+done
 cat >/etc/systemd/system/pilot-connector.service <<EOF
 [Unit]
 Description=Pilot Link cloud connector
@@ -262,9 +295,8 @@ Environment=BIND=${BIND}
 Environment=WS_PATH=${WS_PATH}
 Environment=RELAY_ACCESS_KEYS=${ACCESS_KEYS}
 Environment=RELAY_ACCESS_STRICT=${ACCESS_STRICT}
-Environment=MAX_CONNECTIONS_PER_IP=${MAX_CONNECTIONS_PER_IP}
-Environment=MAX_ROOMS=${MAX_ROOMS}
-ExecStart=${NODE_BIN} ${INSTALL_DIR}/server.mjs
+${CAPACITY_ENV}
+${POLICY_ENV}ExecStart=${NODE_BIN} ${INSTALL_DIR}/server.mjs
 Restart=always
 RestartSec=2
 NoNewPrivileges=true
@@ -278,7 +310,13 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 LockPersonality=true
+# 每进程的 fd 上限，只影响中继自己，不会分走 nginx / 站点 / SSH 的额度。
+# 默认值只有 1024，会把容量压到 170 条通道；这里显式放开，容量仍由内存与 CPU 兜住。
 LimitNOFILE=65535
+# 最后一道闸门：容量预算（RELAY_MEMORY_BUDGET_MB）算的是自管理房间内存，
+# 万一有泄漏，cgroup 先杀死中继自己，不会把同机的 nginx / 站点拖进 OOM。
+MemoryHigh=256M
+MemoryMax=384M
 
 [Install]
 WantedBy=multi-user.target

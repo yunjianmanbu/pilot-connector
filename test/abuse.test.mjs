@@ -68,14 +68,26 @@ function closeAll(sockets) {
   }
 }
 
-test('MAX_CONNECTIONS_PER_IP：超出来源上限的 upgrade 被直接拒绝', async () => {
+test('MAX_CONNECTIONS_PER_IP：超出来源上限时释放最久未用的连接，而不是直接拒绝', async () => {
   const child = await startRelay({ PORT: '18989', MAX_CONNECTIONS_PER_IP: '2' })
   try {
-    const { opened, sockets } = await tryConnect('ws://127.0.0.1:18989/connector', 5)
-    assert.equal(opened, 2, '只应放行 2 条，其余在 upgrade 阶段被拒')
+    const url = 'ws://127.0.0.1:18989/connector'
+    const first = new WebSocket(url)
+    await once(first, 'open')
+    await new Promise((r) => setTimeout(r, 80))
+    const second = new WebSocket(url)
+    await once(second, 'open')
+    await new Promise((r) => setTimeout(r, 80))
+
+    // 第三条进来时上限已满：先释放最久未用的那条（first），自己照样进得来。
+    const third = new WebSocket(url)
+    await once(third, 'open')
+
     const health = await (await fetch('http://127.0.0.1:18989/healthz')).json()
+    assert.ok(health.evicted.sockets >= 1, '满载时应释放最久未用的连接')
     assert.equal(health.sources, 1, 'healthz 应报告 1 个来源地址')
-    closeAll(sockets)
+    assert.equal(third.readyState, WebSocket.OPEN, '新连接不应被拒在外面')
+    closeAll([first, second, third])
   } finally {
     child.kill()
     await once(child, 'exit')
@@ -131,6 +143,84 @@ test('MAX_CONNECTIONS_PER_IP=0：关闭上限后不再计数', async () => {
     const { opened, sockets } = await tryConnect('ws://127.0.0.1:18991/connector', 4)
     assert.equal(opened, 4, '上限关闭时应全部放行')
     closeAll(sockets)
+  } finally {
+    child.kill()
+    await once(child, 'exit')
+  }
+})
+
+/** 打开一条连接，发 relay.hello，返回可用于断言的句柄 */
+function joinRoom(url, room) {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(url)
+    const state = { ready: false, error: '', code: 0, ws }
+    ws.on('open', () => {
+      ws.send(
+        JSON.stringify({ type: 'relay.hello', role: 'host', room, key: 'roomKeyForCapacityTest01234', protocol: 1 })
+      )
+    })
+    ws.on('message', (raw) => {
+      let frame
+      try {
+        frame = JSON.parse(String(raw))
+      } catch {
+        return
+      }
+      if (frame.type === 'relay.error') state.error = frame.message || ''
+      if (frame.type === 'relay.ready') {
+        state.ready = true
+        resolve(state)
+      }
+    })
+    ws.on('close', (code) => {
+      state.code = code
+    })
+    ws.on('error', () => {})
+    setTimeout(() => resolve(state), 4000).unref()
+  })
+}
+
+test('通道满载时按最久未使用释放一个房间，再放新连接进来', async () => {
+  const child = await startRelay({ PORT: '18993', MAX_ROOMS: '1' })
+  try {
+    const url = 'ws://127.0.0.1:18993/connector'
+    const first = await joinRoom(url, 'roomForCapacityTestAAA1')
+    assert.equal(first.ready, true, '第一个房间应建成功')
+    await new Promise((r) => setTimeout(r, 200))
+
+    const second = await joinRoom(url, 'roomForCapacityTestBBB1')
+    assert.equal(second.ready, true, '满载时应腾出最久未用的房间，而不是直接拒绝')
+    assert.equal(first.error.length > 0 || first.code === 4006, true, '被释放的一端应收到提示或 4006')
+
+    const health = await (await fetch('http://127.0.0.1:18993/healthz')).json()
+    assert.equal(health.rooms, 1, '释放后只应留下新房间')
+    assert.equal(health.evicted.rooms, 1)
+    assert.equal(health.capacity.maxRooms, 1)
+    assert.equal(health.capacity.evictPolicy, 'lru')
+    closeAll([first.ws, second.ws])
+  } finally {
+    child.kill()
+    await once(child, 'exit')
+  }
+})
+
+test('来源地址满载时释放最久未用的连接，不直接拒绝新连接', async () => {
+  const child = await startRelay({
+    PORT: '18994',
+    MAX_CONNECTIONS_PER_IP: '1',
+  })
+  try {
+    const url = 'ws://127.0.0.1:18994/connector'
+    const idle = new WebSocket(url)
+    await once(idle, 'open')
+    await new Promise((r) => setTimeout(r, 200))
+
+    const fresh = await joinRoom(url, 'roomForCapacityTestCCC1')
+    assert.equal(fresh.ready, true, '满载时该释放最久未用的连接，而不是把新连接拒在 upgrade 阶段')
+
+    const health = await (await fetch('http://127.0.0.1:18994/healthz')).json()
+    assert.ok(health.evicted.sockets >= 1, 'healthz 应记到释放数')
+    closeAll([idle, fresh.ws])
   } finally {
     child.kill()
     await once(child, 'exit')

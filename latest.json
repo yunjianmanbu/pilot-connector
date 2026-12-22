@@ -1,19 +1,19 @@
 {
   "name": "Pilot Connector",
-  "version": "0.2.3",
+  "version": "0.5.0",
   "channel": "stable",
   "requires": "Node.js >= 22.12",
-  "date": "2026-11-20",
+  "date": "2026-12-14",
   "installScript": "https://download.medpilot.cc/pilot/connector/install.sh",
   "linux": {
-    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.2.3-linux.tar.gz",
-    "size": 67481,
-    "sha256": "a041db834bf00280c385450a767f6bebad468811f52e13a0a17fdce29ebfb404"
+    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.5.0-linux.tar.gz",
+    "size": 85688,
+    "sha256": "7497e12bd9556348179046c91ea472bf2533d32c58626bb41a4bcbaf4dfe00a6"
   },
   "windows": {
-    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.2.3-windows.zip",
-    "size": 80568,
-    "sha256": "0b84d244114bcf5849cd01c79ca3a15b6c934572b0854f5c624103b2e59ecb8d"
+    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.5.0-windows.zip",
+    "size": 98837,
+    "sha256": "9ad22bc82bdaef98eb5ba54ae2b581c829f8afc7c7c7fc27726a14482f825a59"
   },
-  "notes": "L1 准入码 + 随机连接路径：安装脚本自动生成 home:<随机> 准入码与 /c/<随机> 路径并打印整条连接串；中继在建房间前校验准入码，码不对以 4009 拒绝，日志与 /healthz 暴露 anonymous/rejected 计数。默认 RELAY_ACCESS_STRICT=0 只记录不拦截，确认各端升级后再改 1。转发逻辑、盲中继承诺与协议不变。"
+  "notes": "0.5.0：9 位数字唯一码房间——唯一码即房间名，手机凭唯一码入房（普通房间仍校验房间密钥）；同一唯一码房间已有电脑在线时，仅同一桌面实例可重连替换，其他连接非致命拒绝，已建立连接不被打断；满载改为按最久未使用释放，移除 RELAY_STALE_DAYS"
 }

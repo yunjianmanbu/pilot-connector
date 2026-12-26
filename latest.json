@@ -1,19 +1,19 @@
 {
   "name": "Pilot Connector",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "channel": "stable",
   "requires": "Node.js >= 22.12",
-  "date": "2026-12-14",
+  "date": "2026-12-24",
   "installScript": "https://download.medpilot.cc/pilot/connector/install.sh",
   "linux": {
-    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.5.0-linux.tar.gz",
-    "size": 85688,
-    "sha256": "7497e12bd9556348179046c91ea472bf2533d32c58626bb41a4bcbaf4dfe00a6"
+    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.6.0-linux.tar.gz",
+    "size": 89164,
+    "sha256": "84e36e5accee22f5715d770300440f81c0f1ab47127b6d11f36a0e9840ba37a0"
   },
   "windows": {
-    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.5.0-windows.zip",
-    "size": 98837,
-    "sha256": "9ad22bc82bdaef98eb5ba54ae2b581c829f8afc7c7c7fc27726a14482f825a59"
+    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.6.0-windows.zip",
+    "size": 102353,
+    "sha256": "dde5bf59442bf73d997a2dd0e1eaa499b1ece6498811e46d7ba16b6b6f1ce170"
   },
-  "notes": "0.5.0：9 位数字唯一码房间——唯一码即房间名，手机凭唯一码入房（普通房间仍校验房间密钥）；同一唯一码房间已有电脑在线时，仅同一桌面实例可重连替换，其他连接非致命拒绝，已建立连接不被打断；满载改为按最久未使用释放，移除 RELAY_STALE_DAYS"
+  "notes": "0.6.0：新增 GET /turn-credentials，给 WebRTC 远程桌面发 TURN 临时账号（coturn use-auth-secret）；配 TURN_SHARED_SECRET 才启用，留空行为不变"
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createServer } from 'node:http'
-import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { WebSocketServer, WebSocket } from 'ws'
 import { planCapacity, describeCapacity } from './capacity.mjs'
 
@@ -27,6 +27,11 @@ import { planCapacity, describeCapacity } from './capacity.mjs'
  *   host   -> relay.close   { cid, code, reason }
  *   relay  -> host          { type:'relay.peer-open'|'relay.peer-close', cid }
  *   relay  -> client        { type:'relay.error', message, fatal? }
+ *
+ * 普通 HTTP（不是 WebSocket）：
+ *   GET /capacity         这台中继还能开多少条通道（公开）
+ *   GET /healthz          运维快照（只在该机上看）
+ *   GET /turn-credentials WebRTC 远程桌面用的 TURN 临时账号（配了 TURN_SHARED_SECRET 才有）
  */
 
 const PORT = Number(process.env.PORT || 8787)
@@ -185,6 +190,51 @@ if (ACCESS_STRICT && ACCESS_KEYS.size === 0) {
   // instead of silently locking every device out.
   console.error('[pilot-connector] RELAY_ACCESS_STRICT 已开启但没有配置 RELAY_ACCESS_KEYS')
   process.exit(1)
+}
+
+// TURN 临时凭据（WebRTC 远程桌面用）。算法与 coturn 的 use-auth-secret 一致：
+// username = "<过期 unix 秒>:<随机 id>"，credential = base64(HMAC-SHA1(secret, username))。
+// TURN_SHARED_SECRET 为空 = 不提供 TURN（老部署行为不变），端点回 404。
+// urls 来自 TURN_URLS，或用 TURN_HOST 拼默认的 stun/turn 两条。
+const TURN_SHARED_SECRET = String(process.env.TURN_SHARED_SECRET || '').trim()
+const TURN_TTL_SECONDS = Math.min(
+  3600,
+  readNumberEnv(process.env.TURN_TTL_SECONDS, 600, { min: 60 }),
+)
+const TURN_URLS = (() => {
+  const explicit = String(process.env.TURN_URLS || '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)
+  if (explicit.length > 0) return explicit
+  const host = String(process.env.TURN_HOST || '').trim()
+  if (!host) return []
+  return [`stun:${host}:3478`, `turn:${host}:3478?transport=udp`]
+})()
+// 每个来源每分钟能领几次：公开端点，不设闸门等于把转发带宽敞开给扫描器。
+const TURN_CREDENTIALS_PER_MINUTE = readNumberEnv(process.env.TURN_CREDENTIALS_PER_MINUTE, 20, {
+  allowOff: true,
+})
+const turnCredBuckets = new Map()
+
+/** 记一次领取；超出该来源每分钟配额返回 false。0 = 关闭这一道。 */
+function takeTurnCredSlot(ip) {
+  if (TURN_CREDENTIALS_PER_MINUTE === 0) return true
+  const now = Date.now()
+  const bucket = turnCredBuckets.get(ip)
+  if (!bucket || now - bucket.since >= 60_000) {
+    // 顺手清掉过期桶：来源地址不固定时这张表会长，但只留最近一分钟的。
+    if (turnCredBuckets.size > 2000) {
+      for (const [key, value] of turnCredBuckets) {
+        if (now - value.since >= 60_000) turnCredBuckets.delete(key)
+      }
+    }
+    turnCredBuckets.set(ip, { since: now, count: 1 })
+    return true
+  }
+  if (bucket.count >= TURN_CREDENTIALS_PER_MINUTE) return false
+  bucket.count += 1
+  return true
 }
 
 function normalizeIp(value) {
@@ -869,6 +919,48 @@ const server = createServer((request, response) => {
       'X-Content-Type-Options': 'nosniff',
     })
     response.end(text)
+    return
+  }
+
+  // WebRTC 远程桌面的 TURN 临时账号。客户端拿着它去连 coturn，媒体就能在对称 NAT 下
+  // 转发；过期时间由 coturn 按 username 里的时间戳校验，这里不存任何账号。
+  // 与 /capacity 一样公开、允许跨域（网页端也要能取），但不带任何运营数据。
+  if (request.method === 'GET' && pathname === '/turn-credentials') {
+    const headers = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff',
+    }
+    const refuse = (status, message) => {
+      const body = JSON.stringify({ ok: false, app: 'pilot-connector', error: message })
+      response.writeHead(status, { ...headers, 'Content-Length': Buffer.byteLength(body) })
+      response.end(body)
+    }
+    if (!TURN_SHARED_SECRET) {
+      refuse(404, '这台中继没有配置 TURN')
+      return
+    }
+    if (TURN_URLS.length === 0) {
+      refuse(503, '这台中继配置了 TURN 密钥，但没有 TURN_URLS 或 TURN_HOST')
+      return
+    }
+    if (!takeTurnCredSlot(clientIp(request))) {
+      refuse(429, '领取 TURN 账号太频繁，请稍后再试')
+      return
+    }
+    const username = `${Math.floor(Date.now() / 1000) + TURN_TTL_SECONDS}:${randomBytes(6).toString('hex')}`
+    const credential = createHmac('sha1', TURN_SHARED_SECRET).update(username).digest('base64')
+    const body = JSON.stringify({
+      ok: true,
+      app: 'pilot-connector',
+      urls: TURN_URLS,
+      username,
+      credential,
+      ttl: TURN_TTL_SECONDS,
+    })
+    response.writeHead(200, { ...headers, 'Content-Length': Buffer.byteLength(body) })
+    response.end(body)
     return
   }
 

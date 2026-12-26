@@ -14,6 +14,21 @@ Pilot Connector 是桌面端与手机之间的自建盲转发中继。它只按�
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。每个版本都需要 Node.js >= 22.12。
 
+## [0.6.0] - 2026-12-24
+
+### 新增
+
+- **TURN 临时凭据端点** `GET /turn-credentials`：给 WebRTC 远程桌面发一次性账号，算法与
+  coturn 的 `use-auth-secret` 一致（`username = "<过期秒>:<随机 id>"`，
+  `credential = base64(HMAC-SHA1(secret, username))`）。由 `TURN_SHARED_SECRET` 开关，
+  留空时回 404，老部署行为不变；同一来源每分钟 20 次上限（`TURN_CREDENTIALS_PER_MINUTE`）。
+- `TURN_HOST` / `TURN_URLS` / `TURN_TTL_SECONDS` 三个环境变量，install.sh 与 systemd unit 同步。
+
+### 文档
+
+- README（中英）补 TURN 环境变量表与 coturn 配置要点；`deploy/nginx-connector.conf` 与
+  install.sh 生成的 nginx 配置都加了 `/turn-credentials` 的 location。
+
 ## [0.5.0] - 2026-12-14
 
 ### 新增

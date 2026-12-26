@@ -16,6 +16,24 @@ Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/). Every entry needs Node.js >= 22.12.
 
+## [0.6.0] - 2026-12-24
+
+### Added
+
+- **TURN credentials endpoint** `GET /turn-credentials`: issues short-lived accounts for the
+  WebRTC remote desktop, using the same scheme as coturn's `use-auth-secret`
+  (`username = "<expiry>:<random id>"`, `credential = base64(HMAC-SHA1(secret, username))`).
+  Gated by `TURN_SHARED_SECRET`; empty means 404, so existing deployments do not change.
+  Capped at 20 credentials per source per minute (`TURN_CREDENTIALS_PER_MINUTE`).
+- `TURN_HOST` / `TURN_URLS` / `TURN_TTL_SECONDS` environment variables, wired into install.sh
+  and the systemd unit.
+
+### Documentation
+
+- README (zh/en) gains the TURN variable table and coturn setup notes;
+  `deploy/nginx-connector.conf` and the nginx config install.sh writes both get a
+  `/turn-credentials` location.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added

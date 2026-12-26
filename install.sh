@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="${PILOT_CONNECTOR_VERSION:-0.5.0}"
+VERSION="${PILOT_CONNECTOR_VERSION:-0.6.0}"
 BASE_URL="${PILOT_CONNECTOR_BASE_URL:-https://download.medpilot.cc/pilot/connector}"
 NODE_VERSION="${NODE_VERSION:-22.12.0}"
 NODE_MIRROR="${NODE_MIRROR:-https://nodejs.org/dist}"
@@ -35,6 +35,12 @@ RELAY_ROOM_MB_PER_MIN="${RELAY_ROOM_MB_PER_MIN:-}"
 RELAY_IP_MB_PER_MIN="${RELAY_IP_MB_PER_MIN:-}"
 RELAY_AUTH_TIMEOUT_MS="${RELAY_AUTH_TIMEOUT_MS:-}"
 RELAY_MAX_MESSAGES_PER_MINUTE="${RELAY_MAX_MESSAGES_PER_MINUTE:-}"
+# TURN 临时凭据（WebRTC 远程桌面）。留空 = 不提供 TURN，/turn-credentials 回 404。
+# TURN_SHARED_SECRET 是密钥，会写进 unit 文件（与 RELAY_ACCESS_KEYS 同一做法）。
+TURN_SHARED_SECRET="${TURN_SHARED_SECRET:-}"
+TURN_HOST="${TURN_HOST:-}"
+TURN_URLS="${TURN_URLS:-}"
+TURN_TTL_SECONDS="${TURN_TTL_SECONDS:-}"
 DOMAIN=""
 EMAIL=""
 SETUP_NGINX=1
@@ -68,6 +74,10 @@ usage() {
   RELAY_MAX_MESSAGES_PER_MINUTE
                    流量闸门。默认 1 MiB 单帧、每房间 64 MiB/分钟、每来源 128 MiB/分钟、
                    15 秒内不握手就断、每连接 900 帧/分钟；设 0 关闭对应维度（见 README「流量闸门」）
+  TURN_SHARED_SECRET / TURN_HOST / TURN_URLS / TURN_TTL_SECONDS
+                   TURN 临时凭据（WebRTC 远程桌面）。TURN_SHARED_SECRET 留空就不提供；
+                   配了它之后 GET /turn-credentials 会发 coturn use-auth-secret 能验的临时账号，
+                   TURN_HOST 用来拼默认的 stun:/turn: 地址
 EOF
 }
 
@@ -277,6 +287,12 @@ for pair in "RELAY_MAX_FRAME_BYTES=${RELAY_MAX_FRAME_BYTES}" \
   "RELAY_MAX_MESSAGES_PER_MINUTE=${RELAY_MAX_MESSAGES_PER_MINUTE}"; do
   [ -n "${pair#*=}" ] && POLICY_ENV="${POLICY_ENV}Environment=${pair}"$'\n'
 done
+# TURN 临时凭据同理：没给密钥就不写，端点自然回 404。
+TURN_ENV=""
+for pair in "TURN_SHARED_SECRET=${TURN_SHARED_SECRET}" "TURN_HOST=${TURN_HOST}" \
+  "TURN_URLS=${TURN_URLS}" "TURN_TTL_SECONDS=${TURN_TTL_SECONDS}"; do
+  [ -n "${pair#*=}" ] && TURN_ENV="${TURN_ENV}Environment=${pair}"$'\n'
+done
 cat >/etc/systemd/system/pilot-connector.service <<EOF
 [Unit]
 Description=Pilot Link cloud connector
@@ -296,7 +312,7 @@ Environment=WS_PATH=${WS_PATH}
 Environment=RELAY_ACCESS_KEYS=${ACCESS_KEYS}
 Environment=RELAY_ACCESS_STRICT=${ACCESS_STRICT}
 ${CAPACITY_ENV}
-${POLICY_ENV}ExecStart=${NODE_BIN} ${INSTALL_DIR}/server.mjs
+${POLICY_ENV}${TURN_ENV}ExecStart=${NODE_BIN} ${INSTALL_DIR}/server.mjs
 Restart=always
 RestartSec=2
 NoNewPrivileges=true
@@ -374,6 +390,11 @@ server {
 
     location = /healthz {
         proxy_pass http://127.0.0.1:${PORT}/healthz;
+        access_log off;
+    }
+
+    location = /turn-credentials {
+        proxy_pass http://127.0.0.1:${PORT}/turn-credentials;
         access_log off;
     }
 }

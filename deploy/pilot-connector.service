@@ -13,6 +13,12 @@ Environment=NODE_ENV=production
 Environment=PORT=8789
 Environment=BIND=127.0.0.1
 Environment=WS_PATH=/connector
+# TURN 临时凭据（WebRTC 远程桌面）：密钥写到 600 权限的 drop-in 里，别写在这个
+# 644 的 unit 里，例如 /etc/systemd/system/pilot-connector.service.d/turn.conf：
+#   [Service]
+#   Environment=TURN_SHARED_SECRET=<与 coturn static-auth-secret 同一个值>
+#   Environment=TURN_HOST=<公网地址或域名>
+# 没配密钥时 /turn-credentials 回 404，其余行为不变。
 # 通道容量由 capacity.mjs 按本机资源算；下面三项留空（注释掉）就是自动。
 # 显式指定只能往下调，超出预算会被夹回预算值。
 # Environment=MAX_ROOMS=10000

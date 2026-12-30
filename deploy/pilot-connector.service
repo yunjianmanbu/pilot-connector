@@ -13,6 +13,19 @@ Environment=NODE_ENV=production
 Environment=PORT=8789
 Environment=BIND=127.0.0.1
 Environment=WS_PATH=/connector
+# 内网穿透的授权记录要能落盘：/opt/pilot-connector 是 ReadOnlyPaths，
+# 状态文件改放 StateDirectory（systemd 自动创建并归属 User）。
+StateDirectory=pilot-connector
+Environment=TUNNEL_STATE_FILE=/var/lib/pilot-connector/tunnel-state.json
+# 自带 TLS：配了证书就自己监听 443 提供 https / wss://，不用再放 nginx。
+# 不配这两行就仍是明文（放在 nginx / Caddy 后面时保持原样）。
+# Environment=TLS_CERT_FILE=/opt/pilot-connector/tls/fullchain.pem
+# Environment=TLS_KEY_FILE=/opt/pilot-connector/tls/privkey.pem
+# 续期后拷新证书进来再 systemctl reload pilot-connector（SIGHUP 热加载，不断连接）。
+ExecReload=/bin/kill -HUP $MAINPID
+# 服务不以 root 运行，监听 443 需要这个 capability；只用 8789 时留着也无害。
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # TURN 临时凭据（WebRTC 远程桌面）：密钥写到 600 权限的 drop-in 里，别写在这个
 # 644 的 unit 里，例如 /etc/systemd/system/pilot-connector.service.d/turn.conf：
 #   [Service]

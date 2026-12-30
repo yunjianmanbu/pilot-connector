@@ -14,6 +14,87 @@ Pilot Connector 是桌面端与手机之间的自建盲转发中继。它只按�
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。每个版本都需要 Node.js >= 22.12。
 
+## [0.7.4] - 2026-12-30
+
+### 新增
+
+- **公网访问域名由部署者自己指定**：新环境变量 `TUNNEL_PUBLIC_HOST`（逗号或空格分隔可多个，容忍 `https://…/`
+  和带端口的写法）填你自己的公网域名。自签证书的 SAN 自动带上这些域名，控制台策略行显示「公网访问域名」，
+  端口号上悬停能看到拼好的公网访问地址。不设时控制台回退到页面主机名，证书 SAN 只有本机名与内网 IP。
+  中继器与插件都不写死任何域名。
+
+### 修复
+
+- **显式指定的证书读不到时不再退回自签证书**：设了 `TUNNEL_TLS_CERT_FILE` / `TUNNEL_TLS_KEY_FILE`
+  却读不到或不是合法 PEM 时，该端口报 `tls-cert-failed:…` 错误，不会悄悄生成自签证书顶替，
+  也不会往你指定的路径写东西。
+- **证书续期后已监听的 https 端口自动换新证书**：每 `TUNNEL_TLS_RELOAD_MS`（默认 60 秒）比较证书文件的
+  mtime+size，变了就重读并对正在监听的端口 `setSecureContext`，不用重启中继器。
+- `tls-cert` 错误改为心跳重试：证书同步到位后，下一次心跳自动重新绑定端口，不必手动点「重连」。
+
+### 变更
+
+- 自签证书的 SAN 除本机名与 IPv4 外，还带上 `TUNNEL_PUBLIC_HOST` 与 `TUNNEL_TLS_DNS` 里的域名。
+
+## [0.7.3] - 2026-12-29
+
+### 新增
+
+- **穿透端口可选 http 或 https**：客户端在 `tunnel.hello` 的端口条目里带上 `tls`（`https` / `http`），
+  中继器为 `https` 端口用 TLS 终结，`http` 端口仍是明文 TCP。证书不用自己准备：首次有 https
+  端口要监听时自动生成一张自签名证书（RSA 2048、SHA-256，SAN 含 `localhost` / 主机名 / 本机 IPv4）
+  并落在状态文件旁的 `tunnel-tls/self-signed.crt|key`，重启复用同一张；想用自己的证书用
+  `TUNNEL_TLS_CERT_FILE` / `TUNNEL_TLS_KEY_FILE`，改 SAN 用 `TUNNEL_TLS_DNS` / `TUNNEL_TLS_IP`。
+  同一公网端口在 http ↔ https 之间切换会重开监听，不用重启中继器。老客户端不带 `tls` 按 `http` 处理。
+- **内置插件「内网穿透」的设置新增「开启 https」开关**：勾上后所有穿透地址以 `https://` 提供；
+  单个端口想单独指定，在那一项末尾加 `@https` 或 `@http` 覆盖全局开关，可与 `@独立` 叠加，
+  多个标记用空格隔开（例如 `21083=22@独立 https`）。
+- **控制台的「待授权」与「端口」两张表各加一列「协议」**；桌面端穿透状态面板在每个端口旁标出
+  http / https，有 https 端口时提示自签名证书不受信任。
+- 老中继器不认识 `tls` 字段时，插件在状态里直接说明「中继器不支持 https（需要升级中继器）」，
+  不会让人以为正在走加密。
+
+## [0.7.2] - 2026-12-28
+
+### 修复
+
+- **中继器在没有网卡地址的环境里启动即崩溃**：`os.networkInterfaces()` 在部分容器 / 云主机上会直接抛
+  `uv_interface_addresses returned Unknown system error`，0.7.1 把它放在模块顶层调用，进程一起来就退出。
+  现在取不到网卡地址只留空，不再影响启动。
+- **公网 IP 探测在境内主机上一直为空**：默认探测端点从 `api.ipify.org`（境内常连不上）改成
+  按可达性依次尝试 `ip.3322.net`、`myip.ipip.net`、`ifconfig.me`，`api.ipify.org` 只作海外兜底；
+  `RELAY_PUBLIC_IP_PROBE_URL` 仍可指定单一端点。
+
+## [0.7.1] - 2026-12-28
+
+### 新增
+
+- **控制台 `/console` 的每条连接都显示设备型号、地址 IP、什么时候创建的连接、总连接时长**：
+  客户端在 `relay.hello` 里带 `device: { model, platform, system, app }` —— Pilot Link 报品牌机型、
+  系统版本与 App 版本，桌面端报主机名、系统与 Pilot 版本；旧客户端不带时，中继从 WebSocket 的
+  `User-Agent` 里取机型（Android WebView / iPhone）。这些字段只用于展示、不参与鉴权，并且会先去掉
+  控制字符再显示。
+- **控制台新增「中继器主机」卡片**：公网 IP（含来源）、版本号、已运行时间，以及所在主机的系统 /
+  内核 / 架构 / CPU / 总内存 / Node 版本。在 systemd 配置里写 `RELAY_PUBLIC_IP` 可固定公网地址，
+  否则启动时出网探测一次，探测不到就用网卡地址。
+- 穿透通道视图新增来源地址、连接创建时间与总连接时长。
+
+## [0.7.0] - 2026-12-28
+
+### 新增
+
+- **中继器自带 TLS 终结（`tls.mjs`）**：设了 `TLS_CERT_FILE` / `TLS_KEY_FILE`（或内联 `TLS_CERT` / `TLS_KEY`）
+  就由中继器自己监听 443 提供 https / wss://，默认 `BIND=0.0.0.0`、`PORT=443`，**不再需要另装 nginx**。
+  没设证书时行为不变（明文 `127.0.0.1:8787`，继续放在反向代理后面）。只给一半会直接拒绝启动。
+- `SIGHUP`（`systemctl reload pilot-connector`）重新读证书并热替换，续期不断已建立的连接。
+- `install.sh`：`--domain` + `--email` 改为只装 certbot、用 HTTP-01 申请证书后交给中继器自己终结 TLS，
+  不再安装 nginx；新增 `--tls-cert` / `--tls-key` / `--tls-ca` 用已有证书。续期由
+  `/etc/letsencrypt/renewal-hooks/deploy/pilot-connector.sh` 拷新证书并 `systemctl reload`。
+  `--no-nginx` 仍接受（现在默认就不装 nginx），供旧命令兼容。
+- `install.ps1`：新增 `-TlsCert` / `-TlsKey`，传了证书就默认监听 443 并改用 https 做健康检查。
+- 打包脚本补齐 `tunnel.mjs`、`console.html`、`tls.mjs`：前两个被 `server.mjs` 直接 import 却没进包，
+  装出来的中继会启动即崩。
+
 ## [0.6.0] - 2026-12-24
 
 ### 新增

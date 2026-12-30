@@ -1,19 +1,19 @@
 {
   "name": "Pilot Connector",
-  "version": "0.6.0",
+  "version": "0.7.4",
   "channel": "stable",
   "requires": "Node.js >= 22.12",
-  "date": "2026-12-24",
+  "date": "2026-12-30",
   "installScript": "https://download.medpilot.cc/pilot/connector/install.sh",
   "linux": {
-    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.6.0-linux.tar.gz",
-    "size": 89164,
-    "sha256": "84e36e5accee22f5715d770300440f81c0f1ab47127b6d11f36a0e9840ba37a0"
+    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.7.4-linux.tar.gz",
+    "size": 141234,
+    "sha256": "62b34e2f1011bfc0a5101d8fd2e36bfd8f0d448303cac960125293e485ef05da"
   },
   "windows": {
-    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.6.0-windows.zip",
-    "size": 102353,
-    "sha256": "dde5bf59442bf73d997a2dd0e1eaa499b1ece6498811e46d7ba16b6b6f1ce170"
+    "url": "https://download.medpilot.cc/pilot/connector/pilot-connector-0.7.4-windows.zip",
+    "size": 156896,
+    "sha256": "8e402a908e78ebefa74772b434791cb645b9c7857b81fb0d7fc81354c1004cb4"
   },
-  "notes": "0.6.0：新增 GET /turn-credentials，给 WebRTC 远程桌面发 TURN 临时账号（coturn use-auth-secret）；配 TURN_SHARED_SECRET 才启用，留空行为不变"
+  "notes": "公网访问域名由部署者在 TUNNEL_PUBLIC_HOST 自己指定；证书续期后已监听 https 端口自动换新；显式证书读不到时报错不退回自签"
 }

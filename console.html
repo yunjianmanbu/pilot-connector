@@ -1,0 +1,1086 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<title>Pilot 中继器控制台</title>
+<style>
+  :root {
+    --bg: #0a0f15;
+    --bg-soft: #0e141d;
+    --card: #111923;
+    --card-hi: #16202c;
+    --line: #1f2c3c;
+    --line-soft: #18232f;
+    --text: #e4ecf4;
+    --dim: #8796a8;
+    --dimmer: #64748b;
+    --blue: #6cb6ff;
+    --green: #5ad17a;
+    --amber: #f2b84b;
+    --red: #ff7070;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  /* 切页签时页面高度会变：出现/消失的纵向滚动条会把居中的 main 顶偏半个条宽。
+     固定预留滚动条槽位，内容宽度在任何一页都一致。 */
+  html { color-scheme: dark; scrollbar-gutter: stable; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(1100px 480px at 15% -12%, #12202e 0%, transparent 62%),
+      var(--bg);
+    color: var(--text);
+    font: 14px/1.55 "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+
+  /* 顶栏：滚动时贴顶，右侧是状态与操作 */
+  header.topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 20px;
+    background: rgba(13, 19, 27, .92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-mark {
+    width: 28px;
+    height: 28px;
+    flex: none;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--blue);
+    background: linear-gradient(135deg, #1b2b3d 0%, #0f1721 100%);
+    border: 1px solid var(--line);
+  }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .01em; }
+  .conn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 10px 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--bg-soft);
+    font-size: 12px;
+    color: var(--dim);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dimmer); display: inline-block; flex: none; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 0 3px rgba(90, 209, 122, .16); }
+  .dot.bad { background: var(--red); box-shadow: 0 0 0 3px rgba(255, 112, 112, .14); }
+  .spacer { flex: 1; }
+  .updated { font-size: 12px; color: var(--dimmer); font-variant-numeric: tabular-nums; }
+
+  /* 通用控件 */
+  input, button, select {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 11px;
+    transition: border-color .15s, background .15s, color .15s, box-shadow .15s;
+  }
+  input::placeholder { color: var(--dimmer); }
+  input:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(108, 182, 255, .14); }
+  button { cursor: pointer; white-space: nowrap; }
+  button:hover:not(:disabled) { border-color: rgba(108, 182, 255, .7); color: #d5e8ff; }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:focus-visible { outline: 2px solid rgba(108, 182, 255, .65); outline-offset: 1px; }
+  button.primary { border-color: rgba(108, 182, 255, .5); color: var(--blue); background: rgba(108, 182, 255, .08); }
+  button.primary:hover:not(:disabled) { background: rgba(108, 182, 255, .16); color: #d5e8ff; }
+  button.danger { border-color: rgba(255, 112, 112, .32); color: var(--red); background: transparent; }
+  button.danger:hover:not(:disabled) { border-color: var(--red); background: rgba(255, 112, 112, .1); color: #ffd3d3; }
+  button.small { padding: 3px 9px; font-size: 12px; border-radius: 7px; }
+  button:disabled { opacity: .5; cursor: default; }
+  .check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--bg-soft);
+    font-size: 12.5px;
+    color: var(--dim);
+    cursor: pointer;
+    user-select: none;
+  }
+  .check:hover { color: var(--text); }
+  .check input { width: 14px; height: 14px; margin: 0; padding: 0; border: 0; background: none; accent-color: var(--blue); box-shadow: none; }
+
+  main { padding: 20px 20px 64px; max-width: 1360px; margin: 0 auto; }
+
+  /* 页签栏 + 筛选 */
+  .toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+  .tabs {
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    flex-wrap: wrap;
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+  }
+  .tabs button {
+    padding: 6px 13px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--dim);
+  }
+  .tabs button:hover:not([aria-selected="true"]) { color: var(--text); background: rgba(255, 255, 255, .03); border-color: transparent; }
+  .tabs button[aria-selected="true"] {
+    background: var(--card-hi);
+    border-color: var(--line);
+    color: var(--text);
+    box-shadow: 0 1px 0 rgba(255, 255, 255, .03) inset;
+  }
+  .tabs button[aria-selected="true"] .count { color: var(--blue); }
+  .tabs .count { color: var(--dimmer); margin-left: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .toolbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  #filter { width: 250px; max-width: 100%; }
+
+  section[hidden] { display: none; }
+  section:not([hidden]) { animation: panel-in .18s ease; }
+  @keyframes panel-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+  .lead { color: var(--dim); font-size: 13px; margin: 0 0 4px; max-width: 920px; }
+  .group { margin-top: 24px; }
+  .group-head { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; }
+  h2 { font-size: 13px; font-weight: 600; color: var(--dim); letter-spacing: .05em; margin: 0; white-space: nowrap; }
+  .group-head .rule { flex: 1; height: 1px; background: var(--line-soft); }
+
+  /* 卡片 */
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); gap: 10px; }
+  .card {
+    background: linear-gradient(180deg, #131c27 0%, #101823 100%);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    min-width: 0;
+    transition: border-color .15s;
+  }
+  .card:hover { border-color: #2a3b50; }
+  .card.warn { border-color: rgba(242, 184, 75, .45); }
+  .card .k { color: var(--dim); font-size: 12px; }
+  .card .v {
+    font-size: 21px;
+    font-weight: 600;
+    margin-top: 3px;
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  .card .v.small { font-size: 13.5px; font-weight: 500; line-height: 1.5; color: #c8d4e2; }
+  .card .v.amber { color: var(--amber); }
+  .note { color: var(--dim); font-size: 12.5px; margin: 10px 0 0; }
+  .sub { color: var(--dim); font-size: 12px; line-height: 1.45; }
+
+  /* 表格：表头贴顶、操作列贴右、行悬停高亮 */
+  .table-wrap {
+    overflow: auto;
+    max-height: 70vh;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--card);
+  }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; }
+  th, td { text-align: left; padding: 10px 14px; vertical-align: top; border-bottom: 1px solid var(--line-soft); }
+  th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: #0f1721;
+    color: var(--dim);
+    font-weight: 500;
+    font-size: 12px;
+    white-space: nowrap;
+    box-shadow: inset 0 -1px 0 var(--line);
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: var(--card-hi); }
+  th.col-last, td.col-last {
+    position: sticky;
+    right: 0;
+    background: var(--card);
+    box-shadow: -12px 0 14px -14px rgba(0, 0, 0, .9);
+  }
+  th.col-last { z-index: 3; background: #0f1721; }
+  tbody tr:hover td.col-last { background: var(--card-hi); }
+  .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+  td.mono { white-space: nowrap; }
+  .sub.mono { white-space: normal; word-break: break-all; color: var(--dimmer); }
+  .cell-pills { margin-top: 6px; }
+  .count-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .count-line + div, .count-line + .peer { margin-top: 6px; }
+
+  .peer + .peer { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-soft); }
+  .peer-main { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .peer-id { color: var(--dimmer); font-size: 11.5px; white-space: nowrap; }
+  .peer-dev { color: var(--text); font-size: 13px; }
+  .peer-meta { color: var(--dim); font-size: 12px; margin-top: 2px; white-space: normal; }
+
+  .kv { display: flex; gap: 8px; white-space: nowrap; font-size: 12.5px; line-height: 1.6; }
+  .kv-k { color: var(--dim); }
+  .kv-v { color: var(--text); }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    line-height: 1.6;
+    border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .pill.ok { color: var(--green); border-color: rgba(90, 209, 122, .35); background: rgba(90, 209, 122, .08); }
+  .pill.warn { color: var(--amber); border-color: rgba(242, 184, 75, .35); background: rgba(242, 184, 75, .08); }
+  .pill.bad { color: var(--red); border-color: rgba(255, 112, 112, .35); background: rgba(255, 112, 112, .08); }
+  .pill.mute { color: var(--dim); }
+  .row-actions { display: flex; gap: 6px; flex-wrap: nowrap; }
+  .empty { color: var(--dim); padding: 22px 14px; text-align: center; font-size: 13px; }
+  .empty.nomatch { border-top: 1px dashed var(--line-soft); padding: 12px; }
+
+  /* 提示条 */
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 50;
+    max-width: 380px;
+    padding: 10px 14px;
+    background: #17222f;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, .45);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: opacity .18s, transform .18s;
+  }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.bad { border-color: rgba(255, 112, 112, .45); color: #ffd3d3; }
+
+  /* 登录卡片 */
+  .login {
+    max-width: 440px;
+    margin: 72px auto;
+    padding: 24px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .35);
+  }
+  .login .brand { margin-bottom: 14px; }
+  .login .brand-title { font-size: 16px; font-weight: 600; }
+  .login .row { display: flex; gap: 8px; margin-top: 14px; }
+  .login input { flex: 1; min-width: 0; }
+  .login .note { margin-top: 4px; }
+
+  code {
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 0 5px;
+    font-size: 12.5px;
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  }
+
+  @media (max-width: 760px) {
+    header.topbar { padding: 10px 14px; gap: 8px; }
+    main { padding: 16px 12px 56px; }
+    .toolbar-right { width: 100%; margin-left: 0; }
+    #filter { flex: 1; width: auto; }
+    .cards { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
+    .card .v { font-size: 18px; }
+    .login { margin: 40px 14px; padding: 20px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">P</span>
+    <h1>Pilot 中继器控制台</h1>
+    <span class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">未连接</span></span>
+  </div>
+  <span class="spacer"></span>
+  <span id="updated" class="updated"></span>
+  <label id="auto-wrap" class="check" title="每 3 秒自动刷新一次"><input id="auto" type="checkbox" checked>自动刷新</label>
+  <button id="refresh" type="button">立即刷新</button>
+  <button id="logout" type="button">退出</button>
+</header>
+
+<div id="login" class="login">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">P</span>
+    <span class="brand-title">Pilot 中继器控制台</span>
+  </div>
+  <p class="note">令牌就是中继器服务里配置的 <code>RELAY_ADMIN_TOKEN</code>。它只保存在这个浏览器标签页的 sessionStorage，关掉标签页即失效。</p>
+  <div class="row">
+    <input id="token" type="password" autocomplete="off" placeholder="管理令牌" aria-label="管理令牌">
+    <button id="login-btn" class="primary" type="button">进入</button>
+  </div>
+</div>
+
+<main id="app" hidden>
+  <div class="toolbar">
+    <div class="tabs" role="tablist" aria-label="通道视图">
+      <button type="button" role="tab" data-tab="relay" aria-selected="true">中继通道<span class="count" id="count-relay"></span></button>
+      <button type="button" role="tab" data-tab="desktop" aria-selected="false">远程桌面通道<span class="count" id="count-desktop"></span></button>
+      <button type="button" role="tab" data-tab="tunnel" aria-selected="false">内网穿透通道<span class="count" id="count-tunnel"></span></button>
+    </div>
+    <div class="toolbar-right">
+      <input id="filter" type="search" placeholder="筛选：设备 / IP / 端口 / 通道" autocomplete="off" aria-label="筛选当前页签的表格">
+    </div>
+  </div>
+
+  <section id="tab-relay" role="tabpanel" aria-label="中继通道">
+    <p class="lead">中继通道是手机连电脑（Pilot Link）走的长连接房间：一台电脑一条主机通道，每台手机一个对等连接。这里看到的是当前在线的房间，断开后手机需要重新连接。</p>
+    <div class="group">
+      <div class="group-head"><h2>概览</h2><span class="rule"></span></div>
+      <div class="cards" id="relay-cards"></div>
+      <p class="note" id="relay-policy"></p>
+    </div>
+    <div class="group">
+      <div class="group-head"><h2>在线房间</h2><span class="rule"></span></div>
+      <div class="table-wrap" id="relay-table"></div>
+    </div>
+    <div class="group">
+      <div class="group-head"><h2>中继器进程</h2><span class="rule"></span></div>
+      <div class="cards" id="server-cards"></div>
+      <p class="note" id="server-limits"></p>
+    </div>
+    <div class="group">
+      <div class="group-head"><h2>中继器主机</h2><span class="rule"></span></div>
+      <div class="cards" id="host-cards"></div>
+      <p class="note" id="host-note"></p>
+    </div>
+  </section>
+
+  <section id="tab-desktop" role="tabpanel" aria-label="远程桌面通道" hidden>
+    <p class="lead">远程桌面通道：被控端（电脑）在远程桌面窗口处理请求期间会在这条中继通道上声明「远程桌面在线」。断开这条通道会同时断开该房间里的手机连接。</p>
+    <div class="group">
+      <div class="group-head"><h2>概览</h2><span class="rule"></span></div>
+      <div class="cards" id="desktop-cards"></div>
+      <p class="note" id="desktop-waiting"></p>
+    </div>
+    <div class="group">
+      <div class="group-head"><h2>远程桌面会话</h2><span class="rule"></span></div>
+      <div class="table-wrap" id="desktop-table"></div>
+    </div>
+  </section>
+
+  <section id="tab-tunnel" role="tabpanel" aria-label="内网穿透通道" hidden>
+    <p class="lead">内网穿透通道：装了「内网穿透」插件的电脑在这里注册想发布的端口。新端口的第一次申请是「待授权」，在下表点「授权」之后中继器才开始监听该公网端口；授权会写进状态文件，重启中继器不用重批。</p>
+    <div class="group">
+      <div class="group-head"><h2>概览</h2><span class="rule"></span></div>
+      <div class="cards" id="tunnel-cards"></div>
+      <p class="note" id="tunnel-policy"></p>
+    </div>
+    <div class="group">
+      <div class="group-head"><h2>待授权的端口</h2><span class="rule"></span></div>
+      <div class="table-wrap" id="tunnel-pending"></div>
+    </div>
+    <div class="group">
+      <div class="group-head"><h2>全部端口</h2><span class="rule"></span></div>
+      <div class="table-wrap" id="tunnel-ports"></div>
+    </div>
+    <div class="group">
+      <div class="group-head"><h2>在线穿透通道</h2><span class="rule"></span></div>
+      <div class="table-wrap" id="tunnel-channels"></div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  'use strict'
+  var TOKEN_KEY = 'pilot-relay-admin-token'
+  var AUTO_KEY = 'pilot-relay-console-auto'
+  var POLL_MS = 3000
+  // 持续增长的耗时字段不进「重绘指纹」：它们由每秒一次的 ticker 原地改字，
+  // 不必为了跳秒把整张表重建一遍（重建会打断悬停、选中文字与正在点的按钮）。
+  var VOLATILE = { connectedMs: 1, idleMs: 1, ageMs: 1, sinceMs: 1, uptimeMs: 1, now: 1 }
+
+  var state = {
+    token: sessionStorage.getItem(TOKEN_KEY) || '',
+    data: null,
+    tab: 'relay',
+    busy: false,
+    timer: null,
+    ticker: null,
+    auto: readFlag(AUTO_KEY, true),
+    filter: '',
+    durBase: Date.now(),
+    painted: {},
+    lastError: '',
+  }
+
+  function readFlag(key, fallback) {
+    try {
+      var raw = localStorage.getItem(key)
+      return raw === null ? fallback : raw !== 'off'
+    } catch (error) {
+      return fallback
+    }
+  }
+  function writeFlag(key, value) {
+    try { localStorage.setItem(key, value ? 'on' : 'off') } catch (error) { /* 隐私模式下忽略 */ }
+  }
+
+  function $(id) { return document.getElementById(id) }
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag)
+    if (attrs) {
+      Object.keys(attrs).forEach(function (key) {
+        if (key === 'text') node.textContent = attrs[key]
+        else if (key === 'class') node.className = attrs[key]
+        else if (key === 'onClick') node.addEventListener('click', attrs[key])
+        else if (attrs[key] !== undefined && attrs[key] !== null) node.setAttribute(key, String(attrs[key]))
+      })
+    }
+    ;(children || []).forEach(function (child) {
+      if (child === null || child === undefined) return
+      node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child)
+    })
+    return node
+  }
+  function pill(text, kind) { return el('span', { class: 'pill ' + (kind || 'mute'), text: text }) }
+  function sub(text) { return el('div', { class: 'sub', text: text }) }
+  function kv(label, value) {
+    return el('div', { class: 'kv' }, [
+      el('span', { class: 'kv-k', text: label }),
+      value && value.nodeType ? value : el('span', { class: 'kv-v', text: String(value) }),
+    ])
+  }
+  function clock(ms) {
+    if (!ms) return '—'
+    var d = new Date(ms)
+    var pad = function (n) { return n < 10 ? '0' + n : String(n) }
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' +
+      pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds())
+  }
+  function deviceName(peer) { return (peer && peer.device) || '未知设备' }
+  function duration(ms) {
+    if (ms === null || ms === undefined || ms < 0) return '—'
+    var s = Math.floor(ms / 1000)
+    if (s < 60) return s + ' 秒'
+    var m = Math.floor(s / 60)
+    if (m < 60) return m + ' 分钟'
+    var h = Math.floor(m / 60)
+    if (h < 24) return h + ' 小时 ' + (m % 60) + ' 分'
+    return Math.floor(h / 24) + ' 天 ' + (h % 24) + ' 小时'
+  }
+  /** 会随时间增长的耗时：带 data-dur，ticker 每秒原地更新，不需要整表重绘。 */
+  function durEl(ms) {
+    if (ms === null || ms === undefined || ms < 0) return el('span', { text: '—' })
+    return el('span', { 'data-dur': String(ms), text: duration(ms) })
+  }
+  function tickDur() {
+    var elapsed = Date.now() - state.durBase
+    var nodes = document.querySelectorAll('[data-dur]')
+    for (var i = 0; i < nodes.length; i++) {
+      var base = Number(nodes[i].getAttribute('data-dur'))
+      if (!isFinite(base)) continue
+      nodes[i].textContent = duration(base + elapsed)
+    }
+  }
+  function formatMiB(value) {
+    var n = Number(value || 0)
+    return (n >= 100 ? Math.round(n) : Math.round(n * 100) / 100) + ' MiB'
+  }
+  function bytesText(bytes) {
+    var n = Number(bytes || 0)
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GiB'
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MiB'
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB'
+    return Math.round(n) + ' B'
+  }
+  function card(label, value, kind) {
+    var valueNode = el('div', { class: 'v' + (kind ? ' ' + kind : '') })
+    if (value && value.nodeType) valueNode.appendChild(value)
+    else valueNode.textContent = String(value)
+    var warning = kind && kind.indexOf('amber') !== -1
+    return el('div', { class: 'card' + (warning ? ' warn' : '') }, [
+      el('div', { class: 'k', text: label }),
+      valueNode,
+    ])
+  }
+  // 每条连接的三件事：设备型号、地址 IP（带创建时间）、总连接时长。
+  function peerBlock(peer) {
+    return el('div', { class: 'peer' }, [
+      el('div', { class: 'peer-main' }, [
+        el('span', { class: 'peer-id mono', text: '#' + peer.id }),
+        el('span', { class: 'peer-dev', text: deviceName(peer) }),
+      ]),
+      el('div', { class: 'peer-meta', text: (peer.ip || '未知地址') + ' · 连接于 ' + clock(peer.connectedAt) }),
+      el('div', { class: 'peer-meta' }, ['已连 ', durEl(peer.connectedMs), ' · 空闲 ', durEl(peer.idleMs)]),
+    ])
+  }
+  function table(headers, rows, emptyText) {
+    if (!rows.length) return el('div', { class: 'empty', text: emptyText })
+    var headCells = headers.map(function (h, index) {
+      return el('th', index === headers.length - 1 ? { class: 'col-last', text: h } : { text: h })
+    })
+    rows.forEach(function (row) {
+      row.setAttribute('data-search', (row.textContent || '').toLowerCase())
+      var cells = row.children
+      if (cells.length && cells[cells.length - 1].tagName === 'TD') cells[cells.length - 1].classList.add('col-last')
+    })
+    return el('table', null, [el('thead', null, [el('tr', null, headCells)]), el('tbody', null, rows)])
+  }
+  function toast(message, bad) {
+    var node = $('toast')
+    node.textContent = message
+    node.className = 'toast show' + (bad ? ' bad' : '')
+    clearTimeout(toast.timer)
+    toast.timer = setTimeout(function () { node.className = 'toast' }, 3600)
+  }
+
+  async function api(path, options) {
+    var init = Object.assign({ method: 'GET' }, options || {})
+    init.headers = Object.assign({ Authorization: 'Bearer ' + state.token }, init.headers || {})
+    if (init.body) init.headers['Content-Type'] = 'application/json'
+    var response = await fetch(path, init)
+    var text = await response.text()
+    var body = null
+    try { body = text ? JSON.parse(text) : null } catch (e) { body = null }
+    if (!response.ok || !body || body.ok === false) {
+      if (response.status === 401) logout('管理令牌不正确')
+      throw new Error((body && body.error) || ('请求失败：HTTP ' + response.status))
+    }
+    return body
+  }
+
+  function setConn(ok, text) {
+    $('conn-dot').className = 'dot ' + (ok ? 'ok' : 'bad')
+    $('conn-text').textContent = text
+  }
+
+  async function refresh() {
+    if (!state.token || state.busy) return
+    state.busy = true
+    try {
+      var data = await api('/admin/api/overview')
+      state.data = data
+      state.durBase = Date.now()
+      state.lastError = ''
+      setConn(true, '已连接')
+      $('updated').textContent = '更新于 ' + new Date().toLocaleTimeString()
+      render()
+    } catch (error) {
+      setConn(false, '连接失败')
+      if (!/管理令牌/.test(error.message) && error.message !== state.lastError) toast(error.message, true)
+      state.lastError = error.message
+    } finally {
+      state.busy = false
+    }
+  }
+
+  async function manualRefresh() {
+    var button = $('refresh')
+    if (button.disabled) return
+    button.disabled = true
+    button.textContent = '刷新中…'
+    try {
+      await refresh()
+    } finally {
+      button.disabled = false
+      button.textContent = '立即刷新'
+    }
+  }
+
+  function fingerprint(value) {
+    return JSON.stringify(value, function (key, val) { return VOLATILE[key] ? 0 : val })
+  }
+  /** 只有数据真的变了才重建对应那一块 DOM；没变就沿用现有节点，不打断正在进行的操作。 */
+  function changed(section, value) {
+    var fp = fingerprint(value)
+    if (state.painted[section] === fp) return false
+    state.painted[section] = fp
+    return true
+  }
+
+  function render() {
+    var data = state.data || {}
+    var relay = data.relay || {}
+    var desktop = data.remoteDesktop || {}
+    var tunnels = data.tunnels || {}
+    $('count-relay').textContent = relay.rooms !== undefined ? ' · ' + relay.rooms : ''
+    $('count-desktop').textContent = desktop.active !== undefined ? ' · ' + desktop.active : ''
+    $('count-tunnel').textContent = tunnels.summary ? ' · 待授权 ' + tunnels.summary.pending : ''
+    if (changed('relay', relay)) renderRelay(relay)
+    if (changed('desktop', desktop)) renderDesktop(desktop)
+    if (changed('tunnel', tunnels)) renderTunnels(tunnels)
+    if (changed('server', data.server)) renderServer(data.server)
+    applyFilter()
+  }
+
+  async function act(path, body, okText) {
+    try {
+      var result = await api(path, { method: 'POST', body: JSON.stringify(body) })
+      toast(result.warning ? okText + '（' + result.warning + '）' : okText, Boolean(result.warning))
+      await refresh()
+    } catch (error) {
+      toast(error.message, true)
+    }
+  }
+
+  function kickButton(key) {
+    return el('button', {
+      type: 'button',
+      class: 'danger small',
+      text: '断开',
+      onClick: function () {
+        if (!window.confirm('断开这条通道？该房间里的手机连接会一起断开。')) return
+        act('/admin/api/relay/kick', { key: key }, '已断开通道')
+      },
+    })
+  }
+
+  function renderRelay(relay) {
+    var policy = relay.policy || {}
+    var totals = relay.totals || {}
+    $('relay-cards').replaceChildren(
+      card('房间', relay.rooms || 0),
+      card('在线电脑', relay.hosts || 0),
+      card('在线手机', relay.phones || 0),
+      card('剩余空位', relay.free !== undefined ? relay.free : '—'),
+      card('本分钟流量', formatMiB(totals.windowMiB)),
+      card('累计转发', bytesText(totals.bytes)),
+      card('满载释放房间', (relay.evicted && relay.evicted.rooms) || 0),
+    )
+    $('relay-policy').textContent =
+      '单房间流量上限 ' + policy.roomMiBPerMinute + ' MiB/分钟，单来源上限 ' + policy.sourceMiBPerMinute +
+      ' MiB/分钟，单连接消息上限 ' + policy.messagesPerMinute + ' 条/分钟，最多 ' + relay.maxRooms + ' 个房间。'
+    var rows = (relay.items || []).map(function (item) {
+      var hostInfo = item.hostInfo
+      var phoneItems = item.phoneItems || []
+      var hostCell = item.host
+        ? el('div', null, [
+            el('div', { class: 'count-line' }, [
+              pill('在线', 'ok'),
+              hostInfo ? el('span', { class: 'peer-dev', text: deviceName(hostInfo) }) : null,
+            ]),
+            hostInfo && hostInfo.ip ? el('div', { class: 'peer-meta', text: '地址 ' + hostInfo.ip }) : null,
+            hostInfo && hostInfo.connectedAt ? el('div', { class: 'peer-meta', text: '连接于 ' + clock(hostInfo.connectedAt) }) : null,
+          ])
+        : el('div', null, [pill('离线', 'warn')])
+      var phoneCell = el('div', null, [
+        el('div', { class: 'count-line' }, [pill('共 ' + (item.phones || 0) + ' 台', phoneItems.length ? 'ok' : 'mute')]),
+      ].concat(phoneItems.length ? phoneItems.map(peerBlock) : [sub('—')]))
+      return el('tr', null, [
+        el('td', null, [
+          el('div', { class: 'mono', text: item.id }),
+          el('div', { class: 'cell-pills' }, [pill(item.kind === 'code' ? '唯一码' : '密钥', item.kind === 'code' ? 'ok' : 'mute')]),
+        ]),
+        el('td', null, [hostCell]),
+        el('td', { class: 'num' }, [hostInfo ? durEl(hostInfo.connectedMs) : '—']),
+        el('td', null, [phoneCell]),
+        el('td', null, [
+          kv('本分钟', el('span', { class: 'num', text: formatMiB(item.windowMiB) })),
+          kv('累计', el('span', { class: 'num', text: bytesText(item.bytes) })),
+        ]),
+        el('td', null, [
+          kv('已存活', durEl(item.ageMs)),
+          kv('空闲', durEl(item.idleMs)),
+        ]),
+        el('td', null, [el('div', { class: 'row-actions' }, [kickButton(item.key)])]),
+      ])
+    })
+    $('relay-table').replaceChildren(table(
+      ['通道 / 类型', '电脑（设备 / 地址 / 连接时间）', '总连接时长', '手机明细（设备 / 地址 / 连接时间 / 时长）', '流量（本分钟 / 累计）', '活动（已存活 / 空闲）', '操作'],
+      rows,
+      '当前没有在线房间',
+    ))
+  }
+
+  function renderDesktop(desktop) {
+    $('desktop-cards').replaceChildren(
+      card('进行中的远程桌面', desktop.active || 0, desktop.active ? 'amber' : ''),
+    )
+    // 只有控制端在等的房间不算会话：控制端会自动重连，列出来会被看成多台设备。
+    $('desktop-waiting').textContent = desktop.waiting
+      ? '另有 ' + desktop.waiting + ' 条控制端在等待被控端上线，未计入上面的会话（被控端上线后才算一场远程桌面）。'
+      : ''
+    var rows = (desktop.items || []).map(function (item) {
+      var hostInfo = item.hostInfo
+      var controllers = item.controllerItems || []
+      var controllerCount = item.controllers !== undefined ? item.controllers : controllers.length
+      var hostCell = hostInfo
+        ? el('div', null, [
+            el('div', { class: 'count-line' }, [
+              pill('在线', 'ok'),
+              el('span', { class: 'peer-dev', text: deviceName(hostInfo) }),
+            ]),
+            hostInfo.ip ? el('div', { class: 'peer-meta', text: '地址 ' + hostInfo.ip }) : null,
+            hostInfo.connectedAt ? el('div', { class: 'peer-meta', text: '连接于 ' + clock(hostInfo.connectedAt) }) : null,
+          ])
+        : el('div', null, [pill('未在线', 'mute')])
+      return el('tr', null, [
+        el('td', null, [el('div', { class: 'mono', text: item.id })]),
+        el('td', null, [hostCell]),
+        el('td', null, [el('div', null, [
+          el('div', { class: 'count-line' }, [pill('共 ' + controllerCount + ' 个', controllerCount ? 'ok' : 'mute')]),
+        ].concat(controllers.length ? controllers.map(peerBlock) : [sub('—')]))]),
+        el('td', null, [
+          kv('已持续', durEl(item.sinceMs)),
+          kv('空闲', durEl(item.idleMs)),
+          kv('转发', el('span', { class: 'num', text: bytesText(item.bytes) })),
+        ]),
+        el('td', null, [el('div', { class: 'row-actions' }, [kickButton(item.key)])]),
+      ])
+    })
+    $('desktop-table').replaceChildren(table(
+      ['通道', '被控端（设备 / 地址 / 连接时间）', '控制端（设备 / 地址 / 连接时间 / 时长）', '状态（已持续 / 空闲 / 转发流量）', '操作'],
+      rows,
+      '当前没有远程桌面会话',
+    ))
+  }
+
+  function renderServer(server) {
+    if (!server) {
+      $('server-cards').replaceChildren(card('中继器进程', '接口未返回这一块（中继器版本较旧）', 'small'))
+      $('server-limits').textContent = ''
+      $('host-cards').replaceChildren()
+      $('host-note').textContent = ''
+      return
+    }
+    var limits = server.limits || {}
+    var access = server.access || {}
+    var abuse = server.abuse || {}
+    var turn = server.turn || {}
+    var host = server.host || {}
+    var ipSource = ipSourceText(server.publicIpSource)
+    $('server-cards').replaceChildren(
+      card('中继版本', server.version || '未知', server.version ? '' : 'small'),
+      card('公网 IP', server.publicIp ? server.publicIp : '未知', server.publicIp ? '' : 'small'),
+      card('已运行', durEl(server.uptimeMs), 'small'),
+      card('进程内存 RSS', server.rssMiB + ' MiB'),
+      card('堆内存', server.heapUsedMiB + ' MiB'),
+      card('WebSocket 连接', server.connections !== undefined ? server.connections : '—'),
+      card('活跃来源 IP', server.sources !== undefined ? server.sources : '—'),
+      card('临时封禁来源', server.blockedSources || 0, server.blockedSources ? 'amber' : ''),
+      card('TLS', server.tls ? '已启用' : '未启用', 'small'),
+      card('TURN', turn.configured ? '已配置 · ' + turn.urls + ' 个地址' : '未配置', 'small'),
+      card('准入码', access.codes ? (access.strict ? '严格模式 · ' : '宽松模式 · ') + access.codes + ' 个' : '未配置', 'small'),
+      card('已拒绝连接', (access.rejected || 0) + ' 次（匿名 ' + (access.anonymous || 0) + ' 次）', 'small'),
+      card('超限计数', '流量 ' + (abuse.bandwidth || 0) + ' · 封禁 ' + (abuse.banned || 0) + ' · 握手超时 ' + (abuse.authTimeout || 0), 'small'),
+    )
+    $('server-limits').textContent =
+      '策略上限：单房间最多 ' + limits.maxPhonesPerRoom + ' 台手机，单 IP 最多 ' +
+      (limits.maxConnectionsPerIp || '不限') + ' 条连接，单帧最大 ' +
+      (limits.maxFrameBytes ? Math.round(limits.maxFrameBytes / 1024) + ' KiB' : '—') +
+      '，单连接消息上限 ' + (limits.maxMessagesPerMinute || '不限') + ' 条/分钟，总房间上限 ' +
+      limits.maxRooms + '（内存预算 ' + (server.memoryBudgetMiB || '—') + ' MiB）。'
+    // 没有 host 段的中继器版本较旧：只保留公网 IP 来源那句提示，别显示一排空卡片。
+    if (!host.hostname && !host.osType) {
+      $('host-cards').replaceChildren(card('中继器主机', '接口未返回系统信息（中继器版本较旧）', 'small'))
+      $('host-note').textContent = ''
+      return
+    }
+    var osText = [host.osName || host.osType, host.kernel ? '内核 ' + host.kernel : ''].filter(Boolean).join(' · ')
+    var hardware = [host.arch, host.cpuCount ? host.cpuCount + ' 核' : ''].filter(Boolean).join(' · ')
+    $('host-cards').replaceChildren(
+      card('主机名', host.hostname || '未知', 'small'),
+      card('操作系统', osText || '未知', 'small'),
+      card('架构 / CPU', hardware || '未知', 'small'),
+      card('CPU 型号', host.cpuModel || '未知', 'small'),
+      card('总内存', host.totalMemMiB ? host.totalMemMiB + ' MiB（约 ' + (host.totalMemMiB / 1024).toFixed(1) + ' GiB）' : '未知', 'small'),
+      card('Node.js', host.nodeVersion || '未知', 'small'),
+      card('进程启动于', server.startedAt ? new Date(server.startedAt).toLocaleString() : '未知', 'small'),
+      card('公网 IP 来源', ipSource, 'small'),
+    )
+    $('host-note').textContent = server.publicIpSource === 'interface'
+      ? '公网 IP 取自网卡地址；如果中继器在 NAT / 内网后面，在 systemd 配置里写 RELAY_PUBLIC_IP=<公网地址> 后重启中继器。'
+      : server.publicIpSource === 'probe'
+        ? '公网 IP 由中继器定期出网探测得到；要固定为指定地址，在 systemd 配置里写 RELAY_PUBLIC_IP=<公网地址>。'
+        : ''
+  }
+
+  function ipSourceText(source) {
+    if (source === 'env') return '环境变量 RELAY_PUBLIC_IP'
+    if (source === 'probe') return '出网探测'
+    if (source === 'interface') return '网卡地址'
+    return '未知'
+  }
+
+  function decideButton(label, action, port, kind) {
+    return el('button', {
+      type: 'button',
+      class: (kind ? kind + ' ' : '') + 'small',
+      text: label,
+      onClick: function () { act('/admin/api/tunnels/decide', { action: action, clientId: port.clientId, publicPort: port.publicPort }, '已' + label) },
+    })
+  }
+
+  function portStatusPill(port) {
+    if (port.status === 'approved') {
+      if (port.listenerError) return pill('监听失败：' + port.listenerError, 'bad')
+      if (port.listener) return pill('生效中', 'ok')
+      // 设备在线只是控制通道通着，公网端口还得中继自己 bind 成功才能对外服务。
+      if (port.online) return pill('设备在线 · 公网端口未生效', 'warn')
+      return pill('已授权 · 设备离线', 'warn')
+    }
+    if (port.status === 'pending') return pill('待授权', 'warn')
+    if (port.status === 'revoked') return pill('已撤销', 'bad')
+    return pill('已拒绝', 'bad')
+  }
+
+  function modeText(mode) { return mode === 'dedicated' ? '独立通道' : '默认通道' }
+
+  /** 穿透地址的访问协议：https 由中继器在公网端口上终结 TLS（自签名证书）。 */
+  function tlsText(tls) { return tls === 'https' ? 'https' : 'http' }
+
+  function deviceCell(name, clientId) {
+    return el('td', null, [
+      el('div', { text: name || '未命名设备' }),
+      el('div', { class: 'sub mono', text: clientId || '' }),
+    ])
+  }
+
+  /** 公网访问地址：域名由部署者在中继器的 TUNNEL_PUBLIC_HOST 里自己指定，没指定就用当前页面主机名。 */
+  function tunnelAddress(policy, port) {
+    var host = policy.publicHost || location.hostname || ''
+    if (!host) return ''
+    var scheme = port.tls === 'https' ? 'https' : 'http'
+    var defaultPort = scheme === 'https' ? 443 : 80
+    var shown = host.indexOf(':') >= 0 && host.charAt(0) !== '[' ? '[' + host + ']' : host
+    var num = Number(port.publicPort)
+    return scheme + '://' + shown + (num === defaultPort ? '' : ':' + num) + '/'
+  }
+
+  function renderTunnels(tunnels) {
+    var summary = tunnels.summary || {}
+    var policy = tunnels.policy || {}
+    $('tunnel-cards').replaceChildren(
+      card('在线通道', summary.channels || 0),
+      card('生效中的公网端口', summary.listeners || 0),
+      card('活动连接', summary.streams || 0),
+      card('待授权', summary.pending || 0, summary.pending ? 'amber' : ''),
+      card('累计转发连接', summary.accepted || 0),
+    )
+    var publicHost = policy.publicHost || location.hostname || ''
+    $('tunnel-policy').textContent =
+      '允许申请的公网端口 ' + policy.portRange[0] + '-' + policy.portRange[1] +
+      '，监听地址 ' + policy.publicBind +
+      (publicHost ? '，公网访问域名 ' + publicHost : '') +
+      '，单通道流量上限 ' +
+      (policy.channelMiBPerMinute ? policy.channelMiBPerMinute + ' MiB/分钟' : '不限') +
+      '，单通道并发连接上限 ' + policy.maxStreamsPerChannel + '。'
+
+    var ports = tunnels.ports || []
+    var pending = ports.filter(function (port) { return port.status === 'pending' })
+    $('tunnel-pending').replaceChildren(table(
+      ['设备', '公网端口', '协议', '本机目标', '通道', '申请时间', '操作'],
+      pending.map(function (port) {
+        return el('tr', null, [
+          deviceCell(port.deviceName, port.clientId),
+          el('td', { class: 'num mono', text: String(port.publicPort), title: tunnelAddress(policy, port) || null }),
+          el('td', null, [pill(tlsText(port.tls), port.tls === 'https' ? 'ok' : 'mute')]),
+          el('td', { class: 'mono', text: port.localHost + ':' + port.localPort }),
+          el('td', null, [pill(modeText(port.mode), port.mode === 'dedicated' ? 'ok' : 'mute')]),
+          el('td', { class: 'num', text: clock(port.requestedAt) }),
+          el('td', null, [el('div', { class: 'row-actions' }, [
+            decideButton('授权', 'approve', port, 'primary'),
+            decideButton('拒绝', 'reject', port, 'danger'),
+          ])]),
+        ])
+      }),
+      '没有等待授权的端口申请',
+    ))
+
+    $('tunnel-ports').replaceChildren(table(
+      ['设备', '公网端口', '协议', '本机目标', '通道', '状态', '在线', '活动连接', '操作'],
+      ports.map(function (port) {
+        var actions = []
+        if (port.status === 'approved') actions.push(decideButton('撤销', 'revoke', port, 'danger'))
+        else actions.push(decideButton('授权', 'approve', port, 'primary'))
+        if (port.status === 'pending') actions.push(decideButton('拒绝', 'reject', port, 'danger'))
+        actions.push(decideButton('删除记录', 'remove', port, 'danger'))
+        return el('tr', null, [
+          deviceCell(port.deviceName, port.clientId),
+          el('td', { class: 'num mono', text: String(port.publicPort), title: tunnelAddress(policy, port) || null }),
+          el('td', null, [pill(tlsText(port.tls), port.tls === 'https' ? 'ok' : 'mute')]),
+          el('td', { class: 'mono', text: port.localHost + ':' + port.localPort }),
+          el('td', null, [pill(modeText(port.mode), port.mode === 'dedicated' ? 'ok' : 'mute')]),
+          el('td', null, [portStatusPill(port)]),
+          el('td', null, [port.online ? pill('在线', 'ok') : pill('离线', 'mute')]),
+          el('td', { class: 'num', text: String(port.activeStreams) }),
+          el('td', null, [el('div', { class: 'row-actions' }, actions)]),
+        ])
+      }),
+      '还没有设备注册端口',
+    ))
+
+    var now = tunnels.now || Date.now()
+    $('tunnel-channels').replaceChildren(table(
+      ['通道 / 模式', '设备', '地址 IP', '连接创建时间', '端口', '流量（下行 / 上行）', '连接（总时长 · 连接 / 活动）'],
+      (tunnels.channels || []).map(function (channel) {
+        return el('tr', null, [
+          el('td', null, [
+            el('div', { class: 'mono', text: channel.id }),
+            el('div', { class: 'cell-pills' }, [pill(modeText(channel.scope), channel.scope === 'dedicated' ? 'ok' : 'mute')]),
+          ]),
+          deviceCell(channel.deviceName, channel.clientId),
+          el('td', { class: 'mono', text: channel.ip || '—' }),
+          el('td', { class: 'num', text: clock(channel.connectedAt || channel.openedAt) }),
+          el('td', { class: 'mono', text: channel.ports.join(', ') || '—' }),
+          el('td', null, [
+            kv('下行', el('span', { class: 'num', text: bytesText(channel.bytesDownlink) })),
+            kv('上行', el('span', { class: 'num', text: bytesText(channel.bytesUplink) })),
+          ]),
+          el('td', null, [
+            kv('时长', durEl(channel.connectedMs !== undefined ? channel.connectedMs : now - channel.openedAt)),
+            kv('连接', el('span', { class: 'num', text: channel.connections + ' 连接 / ' + channel.activeStreams + ' 活动' })),
+          ]),
+        ])
+      }),
+      '当前没有在线的穿透通道',
+    ))
+  }
+
+  /** 筛选：只看当前页签里的表格行，按整行文字匹配；没有命中时给一句说明而不是空白。 */
+  function applyFilter() {
+    var query = state.filter.trim().toLowerCase()
+    var sections = document.querySelectorAll('#app section')
+    for (var s = 0; s < sections.length; s++) {
+      if (sections[s].hidden) continue
+      var wraps = sections[s].querySelectorAll('.table-wrap')
+      for (var w = 0; w < wraps.length; w++) {
+        var wrap = wraps[w]
+        var rows = wrap.querySelectorAll('tbody tr')
+        var shown = 0
+        for (var r = 0; r < rows.length; r++) {
+          var hit = !query || (rows[r].getAttribute('data-search') || '').indexOf(query) !== -1
+          rows[r].hidden = !hit
+          if (hit) shown += 1
+        }
+        var marker = wrap.querySelector('.nomatch')
+        var need = Boolean(query) && rows.length > 0 && shown === 0
+        if (need) {
+          var note = '没有匹配「' + query + '」的条目'
+          if (marker) marker.textContent = note
+          else wrap.appendChild(el('div', { class: 'empty nomatch', text: note }))
+        } else if (marker && marker.parentNode) {
+          marker.parentNode.removeChild(marker)
+        }
+      }
+    }
+  }
+
+  function showTab(tab) {
+    state.tab = tab
+    document.querySelectorAll('.tabs button').forEach(function (button) {
+      button.setAttribute('aria-selected', button.getAttribute('data-tab') === tab ? 'true' : 'false')
+    })
+    ;['relay', 'desktop', 'tunnel'].forEach(function (name) {
+      $('tab-' + name).hidden = name !== tab
+    })
+    applyFilter()
+  }
+
+  function startPolling() {
+    clearInterval(state.timer)
+    state.timer = null
+    if (!state.auto) return
+    state.timer = setInterval(function () {
+      if (!document.hidden) refresh()
+    }, POLL_MS)
+  }
+
+  function startTicker() {
+    clearInterval(state.ticker)
+    state.ticker = setInterval(tickDur, 1000)
+  }
+
+  function logout(message) {
+    state.token = ''
+    state.data = null
+    state.painted = {}
+    state.busy = false
+    state.lastError = ''
+    sessionStorage.removeItem(TOKEN_KEY)
+    clearInterval(state.timer)
+    clearInterval(state.ticker)
+    $('app').hidden = true
+    $('login').hidden = false
+    $('logout').hidden = true
+    $('refresh').hidden = true
+    $('auto-wrap').hidden = true
+    $('updated').textContent = ''
+    $('token').value = ''
+    setConn(false, '未连接')
+    if (message) toast(message, true)
+  }
+
+  function enter(token) {
+    var value = String(token || '').trim()
+    if (!value) { toast('请先输入管理令牌', true); return }
+    state.token = value
+    state.painted = {}
+    state.lastError = ''
+    sessionStorage.setItem(TOKEN_KEY, value)
+    $('login').hidden = true
+    $('app').hidden = false
+    $('logout').hidden = false
+    $('refresh').hidden = false
+    $('auto-wrap').hidden = false
+    startPolling()
+    startTicker()
+    refresh()
+  }
+
+  $('login-btn').addEventListener('click', function () { enter($('token').value) })
+  $('token').addEventListener('keydown', function (event) { if (event.key === 'Enter') enter($('token').value) })
+  $('logout').addEventListener('click', function () { logout() })
+  $('refresh').addEventListener('click', function () { manualRefresh() })
+  $('auto').addEventListener('change', function () {
+    state.auto = $('auto').checked
+    writeFlag(AUTO_KEY, state.auto)
+    startPolling()
+    if (state.auto) refresh()
+  })
+  $('filter').addEventListener('input', function () {
+    state.filter = $('filter').value
+    applyFilter()
+  })
+  document.querySelectorAll('.tabs button').forEach(function (button) {
+    button.addEventListener('click', function () { showTab(button.getAttribute('data-tab')) })
+  })
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && state.token && state.auto) refresh()
+  })
+
+  $('auto').checked = state.auto
+  if (state.token) enter(state.token)
+  else {
+    $('logout').hidden = true
+    $('refresh').hidden = true
+    $('auto-wrap').hidden = true
+  }
+})()
+</script>
+</body>
+</html>

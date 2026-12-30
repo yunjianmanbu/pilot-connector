@@ -1,8 +1,170 @@
 #!/usr/bin/env node
-import { createServer } from 'node:http'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { WebSocketServer, WebSocket } from 'ws'
 import { planCapacity, describeCapacity } from './capacity.mjs'
+import { createTunnelManager } from './tunnel.mjs'
+import { loadTls } from './tls.mjs'
+import { readFileSync } from 'node:fs'
+import os from 'node:os'
+import { isIP } from 'node:net'
+import { get as httpsGet } from 'node:https'
+
+// 控制台显示版本用：发布包里 package.json 与 server.mjs 同目录，读不到就留空。
+const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || ''
+  } catch {
+    return ''
+  }
+})()
+
+/** 读 /etc/os-release 的 PRETTY_NAME（如「OpenCloudOS 9.2」）；Windows / macOS 读不到就留空。 */
+function readOsName() {
+  try {
+    const text = readFileSync('/etc/os-release', 'utf8')
+    const match = /^PRETTY_NAME="?([^"\n]+)"?/m.exec(text)
+    return match ? match[1].trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+// 中继器自身的系统信息：进程启动后不会变，算一次就够（控制台每次刷新都会带上）。
+const HOST_INFO = (() => {
+  const cpus = os.cpus()
+  return {
+    hostname: os.hostname(),
+    osName: readOsName(),
+    osType: os.type(),
+    kernel: os.release(),
+    platform: os.platform(),
+    arch: os.arch(),
+    cpuModel: String(cpus[0]?.model || '').trim(),
+    cpuCount: cpus.length,
+    totalMemMiB: Math.round(os.totalmem() / 1024 / 1024),
+    nodeVersion: process.version,
+  }
+})()
+
+// 控制台里的「公网 IP」：中继器自己报出它以谁的身份对外，三个来源按可信度排：
+//   1. RELAY_PUBLIC_IP 环境变量：运维显式指定（NAT 后地址不确定时用这个）；
+//   2. 出网探测：问一个回显本机出口地址的端点，云主机 NAT 后只有它是对的；
+//   3. 网卡上的非回环 IPv4：离线时兜底，云主机上通常只拿到内网地址。
+// 探测失败不报错、不阻塞启动，控制台照常打开，只是来源标成「网卡地址」。
+// RELAY_PUBLIC_IP_PROBE=off 可以彻底关掉出网探测（离线部署、测试）。
+const PUBLIC_IP_ENV = String(process.env.RELAY_PUBLIC_IP || '').trim()
+const PUBLIC_IP_PROBE_URL = String(process.env.RELAY_PUBLIC_IP_PROBE_URL || '').trim()
+// 探测端点按可达性排：国内云主机上 api.ipify.org 往往连不上（远程中继实测超时），
+// ip.3322.net / myip.ipip.net / ifconfig.me 能直出 IPv4，ipify 只留作海外兜底。
+// 设置 RELAY_PUBLIC_IP_PROBE_URL 后只用指定的那一个。
+const PUBLIC_IP_PROBE_URLS = PUBLIC_IP_PROBE_URL
+  ? [PUBLIC_IP_PROBE_URL]
+  : ['https://ip.3322.net', 'https://myip.ipip.net', 'https://ifconfig.me/ip', 'https://api.ipify.org']
+const PUBLIC_IP_PROBE_OFF = /^(off|0|false|no)$/i.test(String(process.env.RELAY_PUBLIC_IP_PROBE || '').trim())
+const PUBLIC_IP_PROBE_INTERVAL_MS = 30 * 60 * 1000
+const publicIpState = { ip: '', source: '' }
+
+/** 内网 / 回环 / 链路本地 / 运营商 NAT 地址：这些不能当公网 IP 展示。 */
+function isPrivateIpv4(ip) {
+  const parts = ip.split('.').map(Number)
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 169 && b === 254) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  return false
+}
+
+/** 网卡上第一个非回环 IPv4；对公网可达的优先，否则退而取第一个内网地址。 */
+function interfaceIpv4() {
+  // 容器 / 受限沙箱里 uv_interface_addresses 可能整个失败（远程 OpenCloudOS 上就是
+  // 「Unknown system error」），这里只用于展示，取不到就留空，绝不能让启动挂掉。
+  let interfaces
+  try {
+    interfaces = os.networkInterfaces()
+  } catch {
+    return ''
+  }
+  const addresses = []
+  for (const entries of Object.values(interfaces || {})) {
+    for (const entry of entries || []) {
+      if (entry.family !== 'IPv4' || entry.internal) continue
+      addresses.push(entry.address)
+    }
+  }
+  return addresses.find((ip) => !isPrivateIpv4(ip)) || addresses[0] || ''
+}
+
+function setPublicIp(ip, source) {
+  if (!ip || isIP(ip) === 0) return
+  publicIpState.ip = ip
+  publicIpState.source = source
+}
+
+// 从响应正文里取第一个公网 IPv4：各家格式不一（纯 IP、ipip.net 的中文说明），
+// 统一抽第一个地址并排掉内网 / 回环，抽不到算这次探测失败。
+function ipv4FromText(text) {
+  const match = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(String(text || ''))
+  if (!match || isIP(match[1]) !== 4 || isPrivateIpv4(match[1])) return ''
+  return match[1]
+}
+
+/** 问一个端点要出口地址；任何异常、超时、非 200 都回空串，绝不往外抛。 */
+function fetchPublicIpCandidate(url, done) {
+  let settled = false
+  const finish = (value) => {
+    if (settled) return
+    settled = true
+    done(value)
+  }
+  let request
+  try {
+    request = httpsGet(url, { timeout: 5000 }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume()
+        finish('')
+        return
+      }
+      let text = ''
+      response.setEncoding('utf8')
+      response.on('data', (chunk) => {
+        if (text.length < 200) text += chunk
+      })
+      response.on('end', () => finish(ipv4FromText(text)))
+      response.on('error', () => finish(''))
+    })
+  } catch {
+    finish('')
+    return
+  }
+  request.on('timeout', () => {
+    request.destroy()
+    finish('')
+  })
+  request.on('error', () => finish(''))
+}
+
+/** 依次问候选端点，拿到第一个公网 IP 就停；全失败就静默结束，等下一轮定时再试。 */
+function probePublicIp(index = 0) {
+  if (PUBLIC_IP_PROBE_OFF || index >= PUBLIC_IP_PROBE_URLS.length) return
+  fetchPublicIpCandidate(PUBLIC_IP_PROBE_URLS[index], (ip) => {
+    if (ip) setPublicIp(ip, 'probe')
+    else probePublicIp(index + 1)
+  })
+}
+
+if (PUBLIC_IP_ENV && isIP(PUBLIC_IP_ENV) !== 0) {
+  setPublicIp(PUBLIC_IP_ENV, 'env')
+} else {
+  setPublicIp(interfaceIpv4(), 'interface') // interfaceIpv4 内部已吞掉取网卡失败，不会抛
+  probePublicIp()
+  const probeTimer = setInterval(probePublicIp, PUBLIC_IP_PROBE_INTERVAL_MS)
+  probeTimer.unref?.()
+}
 
 /**
  * Pilot cloud connector.
@@ -18,7 +180,9 @@ import { planCapacity, describeCapacity } from './capacity.mjs'
  * per-room secret, and is checked before any room is created.
  *
  * Protocol (all frames are JSON):
- *   client -> relay.hello   { role: 'host'|'phone', room, key, protocol, access? }
+ *   client -> relay.hello   { role: 'host'|'phone', room, key, protocol, access?, device? }
+ *     device 可选：{ model, platform, system?, app? }，只用于中继控制台展示设备型号，
+ *     旧客户端不带也能连；不带时控制台退回解析 User-Agent（手机 WebView 的机型）。
  *   relay  -> relay.ready   { role, protocol }
  *   phone  -> relay.frame   { data: <opaque frame> }
  *   relay  -> host          { type:'relay.frame', cid, data }
@@ -34,9 +198,29 @@ import { planCapacity, describeCapacity } from './capacity.mjs'
  *   GET /turn-credentials WebRTC 远程桌面用的 TURN 临时账号（配了 TURN_SHARED_SECRET 才有）
  */
 
-const PORT = Number(process.env.PORT || 8787)
-const BIND = process.env.BIND || '127.0.0.1'
+// TLS 由中继器自己终结（见 tls.mjs）：配了证书就直接对外提供 https / wss://，
+// 不用再在前面放 nginx；没配就仍是明文 http，老部署加了反代的行为不变。
+let TLS = null
+try {
+  TLS = loadTls(process.env)
+} catch (error) {
+  console.error(`pilot-connector: TLS 配置有误，未启动：${error.message}`)
+  process.exit(1)
+}
+// 自己终结 TLS 时它就是对外的那个进程，所以默认监听所有网卡的 443；
+// 明文模式下仍沿用原来的回环地址与 8787，交给反向代理转发。
+const PORT = Number(process.env.PORT || (TLS ? 443 : 8787))
+const BIND = process.env.BIND || (TLS ? '0.0.0.0' : '127.0.0.1')
 const WS_PATH = process.env.WS_PATH || '/connector'
+// 一个中继器三条通道，各走各的路径、各算各的账：
+//   WS_PATH          手机连接电脑的中继房间（房间通道，限流最紧）
+//   DESKTOP_WS_PATH  远程桌面通道：Pilot 与 Pilot 之间的远程控制 / 投屏
+//   TUNNEL_WS_PATH   内网穿透通道：内网穿透插件（见 tunnel.mjs）
+const DESKTOP_WS_PATH = process.env.DESKTOP_WS_PATH || '/desktop'
+const TUNNEL_WS_PATH = process.env.TUNNEL_WS_PATH || '/tunnel'
+// 远程桌面通道复用房间协议，但房间标识在内部加前缀、单独一个命名空间：同一台
+// 中继器上房间通道与远程桌面通道互不相通，同一个房间号不会两条通道串台。
+const DESKTOP_ROOM_PREFIX = 'desk:'
 
 // 通道容量按本机 CPU / 空闲内存 / fd 上限算出（见 capacity.mjs）。环境变量只能
 // 往下调：想把上限开得更高，要么换机器，要么给中继单独限内存，不能靠调大数字去
@@ -64,6 +248,14 @@ const MAX_FRAME_BYTES = readNumberEnv(process.env.RELAY_MAX_FRAME_BYTES, 1024 * 
 const MAX_MESSAGES_PER_MINUTE = readNumberEnv(process.env.RELAY_MAX_MESSAGES_PER_MINUTE, 900, {
   allowOff: true,
 })
+// 远程桌面通道的帧数闸门单独算：一帧屏幕可能是几百 KiB、一秒好几帧，房间通道
+// 那套 900 帧/分钟一跑远程桌面就顶到，所以这条通道默认不限帧（0 = 关闭），要限
+// 再用环境变量打开。它只服务持有房间密钥的两台自己人的电脑。
+const DESKTOP_MAX_MESSAGES_PER_MINUTE = readNumberEnv(
+  process.env.RELAY_DESKTOP_MAX_MESSAGES_PER_MINUTE,
+  0,
+  { allowOff: true }
+)
 const PENDING_PHONE_MS = 90_000
 
 // ---- 流量闸门：限制大文件传输 ----
@@ -76,6 +268,10 @@ const PENDING_PHONE_MS = 90_000
 const BANDWIDTH_WINDOW_MS = 60_000
 const ROOM_BYTES_PER_WINDOW = readMiBPerWindowEnv(process.env.RELAY_ROOM_MB_PER_MIN, 64)
 const IP_BYTES_PER_WINDOW = readMiBPerWindowEnv(process.env.RELAY_IP_MB_PER_MIN, 128)
+// 远程桌面通道的字节闸门（每通道 / 每来源），默认 0 = 关闭。房间通道那套
+// 64 MiB/分钟是给大文件传输定的；远程桌面是实时画面，默认不拿它去卡。
+const DESKTOP_ROOM_BYTES_PER_WINDOW = readMiBPerWindowEnv(process.env.RELAY_DESKTOP_MB_PER_MIN, 0)
+const DESKTOP_IP_BYTES_PER_WINDOW = readMiBPerWindowEnv(process.env.RELAY_DESKTOP_IP_MB_PER_MIN, 0)
 // host 离线时暂存的控制帧也要有字节上限：32 帧 × 1 MiB 曾是单房间 32 MiB 的内存开口。
 const MAX_PENDING_BYTES = 256 * 1024
 // 连上却不握手的连接只占 fd：15 秒内没有 relay.hello 就断。nginx 那侧读超时是 3600s，
@@ -95,6 +291,9 @@ const HOST_GRACE_MS =
 // pair.join). Business frames are dropped so a request cannot execute after
 // the phone has already timed out and shown an error to the user.
 const MAX_PENDING_FRAMES = 32
+// 控制台展示用的远程桌面通道「在线」保鲜期：被控端靠 timer 发 active:false，
+// 这条兜底只防异常退出留下假会话，比被控端的心跳间隔宽得多。
+const DESKTOP_PRESENCE_TTL_MS = 120_000
 const HEARTBEAT_MS = 25_000
 // Mobile links regularly miss a single pong. Terminating on the first miss
 // looks like a random disconnect on the phone; tolerate a few in a row.
@@ -328,19 +527,31 @@ function countBannedSources(now = Date.now()) {
  */
 function chargeBandwidth(socket, room, bytes, now = Date.now()) {
   if (!(bytes > 0)) return ''
+  // 远程桌面通道的「最近活动」与累计流量：被控端在远程桌面窗口处理请求期间会声明
+  // 这条通道有人在用（relay.channel），控制台据此展示，不影响任何计费判断。
+  if (room?.desktop) {
+    room.desktop.lastAt = now
+    room.desktop.bytes = (room.desktop.bytes || 0) + bytes
+  }
+  if (room) room.totalBytes = (room.totalBytes || 0) + bytes
+  // 两条通道各算各的账：房间通道用 64 MiB / 128 MiB/分钟，远程桌面通道用
+  // DESKTOP_* 那组（默认 0 = 关闭）。
+  const desktopLane = socket.lane === 'desktop'
+  const roomBudget = desktopLane ? DESKTOP_ROOM_BYTES_PER_WINDOW : ROOM_BYTES_PER_WINDOW
+  const ipBudget = desktopLane ? DESKTOP_IP_BYTES_PER_WINDOW : IP_BYTES_PER_WINDOW
   let over = ''
-  if (ROOM_BYTES_PER_WINDOW && room) {
+  if (roomBudget && room) {
     if (!room.bytesStart || now - room.bytesStart >= BANDWIDTH_WINDOW_MS) {
       room.bytesStart = now
       room.bytesUsed = 0
     }
     room.bytesUsed = (room.bytesUsed || 0) + bytes
-    if (room.bytesUsed > ROOM_BYTES_PER_WINDOW) over = 'room'
+    if (room.bytesUsed > roomBudget) over = 'room'
   }
-  if (IP_BYTES_PER_WINDOW && socket.clientIp) {
+  if (ipBudget && socket.clientIp) {
     const entry = sourceWindow(socket.clientIp, now)
     entry.bytes += bytes
-    if (entry.bytes > IP_BYTES_PER_WINDOW && !over) over = 'ip'
+    if (entry.bytes > ipBudget && !over) over = 'ip'
   }
   if (!over) return ''
   abuseStats.bandwidth += 1
@@ -447,7 +658,7 @@ function reject(socket, message, code = 4009, fatal = true) {
   closeSocket(socket, code, message)
 }
 
-function createRoom(roomId, key) {
+function createRoom(roomId, key, lane = 'relay') {
   // 满载时才腾位置：释放最久没有业务往来的房间，释放不出来才真的判满。
   if (rooms.size >= MAX_ROOMS) evictLeastRecentlyUsedRooms(rooms.size - MAX_ROOMS + 1)
   if (rooms.size >= MAX_ROOMS) return null
@@ -455,6 +666,8 @@ function createRoom(roomId, key) {
   const room = {
     id: roomId,
     key,
+    // 'relay' = 手机连接电脑的房间通道；'desktop' = 远程桌面通道（/desktop）。
+    lane,
     host: null,
     // Identifies one desktop process across relay-socket reconnects. A new
     // value means the desktop restarted, so phones must re-authenticate.
@@ -681,6 +894,11 @@ function handleHello(socket, frame) {
     return
   }
   if (!authorize(socket, frame.access)) return
+  const device = parseDeviceInfo(frame.device)
+  if (device) socket.device = device
+  const lane = socket.lane === 'desktop' ? 'desktop' : 'relay'
+  // 远程桌面通道的房间在内部带前缀，不会与房间通道里同号的房间撞在一起。
+  const roomKeyId = lane === 'desktop' ? `${DESKTOP_ROOM_PREFIX}${roomId}` : roomId
   const codeRoom = CODE_ROOM_RE.test(roomId)
   const hostInstance =
     role === 'host' && typeof frame.hostInstance === 'string' && ID_RE.test(frame.hostInstance)
@@ -697,7 +915,7 @@ function handleHello(socket, frame) {
     reject(socket, '连接器主机标识不正确')
     return
   }
-  let room = rooms.get(roomId)
+  let room = rooms.get(roomKeyId)
   // 已有电脑在线时，只允许同一桌面实例重连替换。否则任何拿到唯一码的人用
   // 任意密钥发 relay.hello 就能踢掉真正在服务的电脑（对方还会收到 fatal
   // 错误并停止重连），等于凭唯一码把已建立的连接打断。这里 fatal=false，
@@ -715,7 +933,7 @@ function handleHello(socket, frame) {
     return
   }
   if (!room) {
-    room = createRoom(roomId, codePhone ? '' : key)
+    room = createRoom(roomKeyId, codePhone ? '' : key, lane)
     if (!room) {
       // fatal=false：满载是暂时的，客户端应退避后重试，而不是永久停掉中继。
       reject(socket, '连接器繁忙，请稍后重试', 4009, false)
@@ -800,7 +1018,10 @@ function handleMessage(socket, raw) {
     socket.rateCount = 0
   }
   socket.rateCount += 1
-  if (MAX_MESSAGES_PER_MINUTE > 0 && socket.rateCount > MAX_MESSAGES_PER_MINUTE) {
+  // 帧数闸门按通道算：房间通道默认 900 帧/分钟，远程桌面通道默认不限（0）。
+  const desktopLane = socket.lane === 'desktop'
+  const frameLimit = desktopLane ? DESKTOP_MAX_MESSAGES_PER_MINUTE : MAX_MESSAGES_PER_MINUTE
+  if (frameLimit > 0 && socket.rateCount > frameLimit) {
     closeSocket(socket, 4008, 'rate limit')
     return
   }
@@ -808,9 +1029,15 @@ function handleMessage(socket, raw) {
   const frameBytes = typeof raw === 'string' ? Buffer.byteLength(raw) : raw.length
   const overBudget = chargeBandwidth(socket, socket.room, frameBytes)
   if (overBudget) {
-    const budgetMiB = Math.round(
-      (overBudget === 'ip' ? IP_BYTES_PER_WINDOW : ROOM_BYTES_PER_WINDOW) / 1024 / 1024
-    )
+    const budgetBytes =
+      overBudget === 'ip'
+        ? desktopLane
+          ? DESKTOP_IP_BYTES_PER_WINDOW
+          : IP_BYTES_PER_WINDOW
+        : desktopLane
+          ? DESKTOP_ROOM_BYTES_PER_WINDOW
+          : ROOM_BYTES_PER_WINDOW
+    const budgetMiB = Math.round(budgetBytes / 1024 / 1024)
     reject(
       socket,
       overBudget === 'ip'
@@ -854,7 +1081,31 @@ function handleMessage(socket, raw) {
   if (socket.role === 'host') {
     if (frame.type === 'relay.send' || frame.type === 'relay.close') {
       handleHostFrame(socket, frame)
+    } else if (frame.type === 'relay.channel') {
+      handleHostChannel(socket, frame)
     }
+  }
+}
+
+/**
+ * 被控端声明「远程桌面通道正在使用」。中继不读业务帧内容，这条声明是控制台看到
+ * 远程桌面会话的唯一来源；被控端窗口关掉或长时间不做声，声明自然失效。
+ */
+function handleHostChannel(socket, frame) {
+  const room = socket.room
+  if (!room || socket.role !== 'host' || room.host !== socket) return
+  if (frame.channel !== 'remote-desktop') return
+  if (frame.active === true) {
+    const previous = room.desktop
+    room.desktop = {
+      active: true,
+      since: previous?.active ? previous.since : Date.now(),
+      lastAt: Date.now(),
+      bytes: previous?.active ? previous.bytes || 0 : 0,
+    }
+    touchRoom(room)
+  } else {
+    room.desktop = null
   }
 }
 
@@ -865,6 +1116,7 @@ function handleClose(socket) {
   if (socket.role === 'host') {
     if (room.host !== socket) return
     room.host = null
+    room.desktop = null
     if (room.phones.size === 0) {
       clearPending(room)
       deleteRoomIfEmpty(room)
@@ -889,7 +1141,310 @@ function handleClose(socket) {
   deleteRoomIfEmpty(room)
 }
 
-const server = createServer((request, response) => {
+// ---- 中继控制台（/console 与 /admin/api/*）----
+// 房间标识不外泄：控制台看到的是打码后的 id，操作（断开）靠一次性映射 key。
+// 映射只在进程内存里，重启即失效，删掉的房间也会在下一次刷新时从映射里清掉。
+const adminRoomKeys = new Map()
+
+function maskRoomId(roomId) {
+  const text = String(roomId)
+  if (text.length <= 6) return `${text.slice(0, 1)}***`
+  return `${text.slice(0, 3)}…${text.slice(-2)}`
+}
+
+function adminRoomKeyFor(roomId) {
+  for (const [key, id] of adminRoomKeys) {
+    if (id === roomId) return key
+  }
+  const key = randomBytes(6).toString('hex')
+  adminRoomKeys.set(key, roomId)
+  return key
+}
+
+// 设备信息：控制台展示「设备型号」。
+// 客户端在 relay.hello 里报 device（可选），没报就从 User-Agent 猜一个；
+// 字段只收短字符串并去掉控制字符，避免控制台被注入换行或超长文本撑爆。
+function cleanDeviceField(value, max = 60) {
+  if (typeof value !== 'string') return ''
+  return value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max)
+}
+
+function parseDeviceInfo(raw) {
+  if (typeof raw === 'string') {
+    const model = cleanDeviceField(raw, 80)
+    return model ? { model, platform: '', system: '', app: '' } : null
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const model = cleanDeviceField(raw.model) || cleanDeviceField(raw.name)
+  const platform = cleanDeviceField(raw.platform, 24)
+  const system = cleanDeviceField(raw.system, 60)
+  const app = cleanDeviceField(raw.app, 48)
+  if (!model && !platform && !system && !app) return null
+  return { model, platform, system, app }
+}
+
+/** 手机 WebView 的 User-Agent 带机型（Android 13; V2241A）或设备代际（iPhone）。 */
+function deviceFromUserAgent(userAgent) {
+  const text = cleanDeviceField(userAgent, 300)
+  if (!text) return null
+  const ios = /\((iPhone|iPad|iPod)[^)]*OS\s+([\d_]+)/.exec(text)
+  if (ios) {
+    return {
+      model: ios[1],
+      platform: 'ios',
+      system: `iOS ${ios[2].replace(/_/g, '.')}`,
+      app: '',
+    }
+  }
+  const android = /Android\s+([\d.]+)(?:;\s*([^;)]+))?/i.exec(text)
+  if (android) {
+    let model = cleanDeviceField(android[2] || '', 40)
+    // 新版 Chrome 把机型缩成 "K"，语言代码（zh-CN）也不是机型。
+    if (/^(k|wv|mobile|tablet)$/i.test(model) || /^[a-z]{2}-[a-z]{2}$/i.test(model)) model = ''
+    return {
+      model: model || 'Android 设备',
+      platform: 'android',
+      system: `Android ${android[1]}`,
+      app: '',
+    }
+  }
+  return null
+}
+
+/** 这条连接是谁：hello 里报的设备优先，否则退回 User-Agent。 */
+function socketDevice(socket) {
+  if (socket?.device) return socket.device
+  return deviceFromUserAgent(socket?.userAgent)
+}
+
+function deviceLabel(device) {
+  if (!device) return ''
+  return [device.model, device.system, device.app].filter(Boolean).join(' · ').slice(0, 120)
+}
+
+// 控制台里一条对端的可读信息：设备型号、来源、什么时候连上、连了多久、多久没有业务帧。
+// 只给带 RELAY_ADMIN_TOKEN 的管理接口用，不会出现在 /capacity、/healthz 这类对外接口里。
+function adminPeerView(socket, now) {
+  if (!socket) return null
+  const device = socketDevice(socket)
+  return {
+    ip: socket.clientIp || '',
+    device: deviceLabel(device),
+    deviceModel: device?.model || '',
+    platform: device?.platform || '',
+    system: device?.system || '',
+    app: device?.app || '',
+    connectedAt: socket.connectedAt || 0,
+    connectedMs: Math.max(0, now - (socket.connectedAt || now)),
+    idleMs: Math.max(0, now - (socket.lastActiveAt || now)),
+  }
+}
+
+function adminPhoneViews(room, now) {
+  const list = []
+  for (const phone of room.phones.values()) {
+    const view = adminPeerView(phone.socket, now)
+    list.push({
+      id: String(phone.cid || '').slice(0, 8),
+      ip: view?.ip || '',
+      device: view?.device || '',
+      deviceModel: view?.deviceModel || '',
+      platform: view?.platform || '',
+      system: view?.system || '',
+      app: view?.app || '',
+      connectedAt: view?.connectedAt || 0,
+      connectedMs: view?.connectedMs || 0,
+      idleMs: view?.idleMs || 0,
+    })
+  }
+  return list
+}
+
+/** 当前一分钟窗口里这条通道已经转发了多少 MiB（窗口过期算 0）。 */
+function adminWindowMiB(room, now) {
+  if (!room.bytesStart || now - room.bytesStart >= BANDWIDTH_WINDOW_MS) return 0
+  return Math.round(((room.bytesUsed || 0) / 1024 / 1024) * 100) / 100
+}
+
+function adminRelayOverview(now) {
+  for (const [key, roomId] of adminRoomKeys) {
+    if (!rooms.has(roomId)) adminRoomKeys.delete(key)
+  }
+  let hosts = 0
+  let phones = 0
+  let relayRooms = 0
+  let bytes = 0
+  let windowMiB = 0
+  const items = []
+  for (const room of rooms.values()) {
+    // 远程桌面通道的房间单独一个页签，不往房间通道的计数里掺。
+    if (room.lane === 'desktop') continue
+    relayRooms += 1
+    if (room.host) hosts += 1
+    phones += room.phones.size
+    const roomBytes = room.totalBytes || 0
+    const roomWindow = adminWindowMiB(room, now)
+    bytes += roomBytes
+    windowMiB += roomWindow
+    items.push({
+      key: adminRoomKeyFor(room.id),
+      id: maskRoomId(room.id),
+      // 9 位数字是唯一码房间（手机输码配对），其余是密钥房间（Pilot Link 配对）。
+      kind: CODE_ROOM_RE.test(room.id) ? 'code' : 'key',
+      host: Boolean(room.host),
+      phones: room.phones.size,
+      idleMs: Math.max(0, now - (room.lastActiveAt || now)),
+      createdAt: room.createdAt || 0,
+      ageMs: Math.max(0, now - (room.createdAt || now)),
+      bytes: roomBytes,
+      windowMiB: roomWindow,
+      hostInfo: adminPeerView(room.host, now),
+      phoneItems: adminPhoneViews(room, now),
+    })
+  }
+  items.sort((left, right) => left.idleMs - right.idleMs)
+  return {
+    rooms: relayRooms,
+    hosts,
+    phones,
+    maxRooms: MAX_ROOMS,
+    free: Math.max(0, MAX_ROOMS - rooms.size),
+    evicted: {
+      rooms: capacityStats.evictedRooms,
+      sockets: capacityStats.evictedSockets,
+    },
+    totals: {
+      bytes,
+      windowMiB: Math.round(windowMiB * 100) / 100,
+    },
+    policy: {
+      roomMiBPerMinute: ROOM_BYTES_PER_WINDOW
+        ? Math.round(ROOM_BYTES_PER_WINDOW / 1024 / 1024)
+        : 0,
+      sourceMiBPerMinute: IP_BYTES_PER_WINDOW
+        ? Math.round(IP_BYTES_PER_WINDOW / 1024 / 1024)
+        : 0,
+      messagesPerMinute: MAX_MESSAGES_PER_MINUTE,
+    },
+    items,
+  }
+}
+
+function adminDesktopOverview(now) {
+  const items = []
+  // 控制端连着但被控端不在线的房间数：那是控制端在等被控端上线（90 秒后中继会把它踢掉），
+  // 不是一场远程桌面会话，单独计数，不混进会话列表。
+  let waiting = 0
+  for (const room of rooms.values()) {
+    // 远程桌面通道（/desktop）：被控端（host）在线、控制端（phones）连着才算一场会话。
+    // 被控端在每个房间都有一条双生桌面房间，光有 host 不算会话，否则控制台会把
+    // 每一台在线的电脑都当成正在被远程控制；只有控制端也不算，控制端会持续重连，
+    // 把待连的请求列出来会让同一台电脑显示成好几台设备。
+    if (room.lane === 'desktop') {
+      if (room.phones.size === 0) continue
+      if (!room.host) {
+        waiting += room.phones.size
+        continue
+      }
+      items.push({
+        key: adminRoomKeyFor(room.id),
+        id: maskRoomId(room.id.slice(DESKTOP_ROOM_PREFIX.length)),
+        host: Boolean(room.host),
+        controllers: room.phones.size,
+        createdAt: room.createdAt || 0,
+        sinceMs: Math.max(0, now - room.createdAt),
+        idleMs: Math.max(0, now - (room.lastActiveAt || now)),
+        bytes: room.totalBytes || 0,
+        hostInfo: adminPeerView(room.host, now),
+        controllerItems: adminPhoneViews(room, now),
+      })
+      continue
+    }
+    // 旧版被控端（连在房间通道上）：靠 relay.channel 声明「远程桌面在用」。
+    const desktop = room.desktop
+    if (!desktop?.active) continue
+    // 声明有保鲜期：被控端异常退出没来得及发 active:false 时不会永远挂着一个假会话。
+    if (now - (desktop.lastAt || now) > DESKTOP_PRESENCE_TTL_MS) continue
+    items.push({
+      key: adminRoomKeyFor(room.id),
+      id: maskRoomId(room.id),
+      createdAt: desktop.since || 0,
+      sinceMs: Math.max(0, now - desktop.since),
+      idleMs: Math.max(0, now - (desktop.lastAt || now)),
+      bytes: desktop.bytes || 0,
+    })
+  }
+  items.sort((left, right) => left.sinceMs - right.idleMs)
+  return { active: items.length, waiting, items }
+}
+
+/** 中继器进程本身的状态：版本、运行时长、内存、连接数、策略上限。只走管理接口。 */
+function adminServerOverview(now) {
+  const memory = process.memoryUsage()
+  const startedAt = Math.round(now - process.uptime() * 1000)
+  return {
+    version: VERSION,
+    startedAt,
+    uptimeMs: Math.max(0, now - startedAt),
+    // 中继器自己报出对外的公网 IP 与它所在整台机器的信息：控制台「中继器进程」区靠
+    // 这两项回答「这台中继在哪、什么版本、跑了多久、什么系统」。
+    publicIp: publicIpState.ip,
+    publicIpSource: publicIpState.source,
+    host: { ...HOST_INFO, loadavg: os.loadavg().map((value) => Math.round(value * 100) / 100) },
+    rssMiB: Math.round(memory.rss / 1024 / 1024),
+    heapUsedMiB: Math.round(memory.heapUsed / 1024 / 1024),
+    memoryBudgetMiB: CAPACITY.memoryBudgetMiB,
+    connections: wss.clients.size,
+    sources: ipConnections.size,
+    blockedSources: countBannedSources(now),
+    tls: Boolean(TLS),
+    turn: { configured: Boolean(TURN_SHARED_SECRET), urls: TURN_URLS.length },
+    access: {
+      strict: ACCESS_STRICT,
+      codes: ACCESS_KEYS.size,
+      anonymous: accessStats.anonymous,
+      rejected: accessStats.rejected,
+    },
+    abuse: { ...abuseStats },
+    limits: {
+      maxRooms: MAX_ROOMS,
+      maxPhonesPerRoom: MAX_PHONES_PER_ROOM,
+      maxConnectionsPerIp: IP_CONNECTION_LIMIT,
+      maxFrameBytes: MAX_FRAME_BYTES,
+      maxMessagesPerMinute: MAX_MESSAGES_PER_MINUTE,
+      roomMiBPerMinute: ROOM_BYTES_PER_WINDOW
+        ? Math.round(ROOM_BYTES_PER_WINDOW / 1024 / 1024)
+        : 0,
+      sourceMiBPerMinute: IP_BYTES_PER_WINDOW
+        ? Math.round(IP_BYTES_PER_WINDOW / 1024 / 1024)
+        : 0,
+    },
+  }
+}
+
+function adminKickRoom(key) {
+  const roomId = adminRoomKeys.get(key)
+  if (!roomId) return false
+  adminRoomKeys.delete(key)
+  const room = rooms.get(roomId)
+  if (!room) return false
+  return evictRoom(room, '管理员在中继器控制台断开了这条通道')
+}
+
+const tunnel = createTunnelManager({
+  env: process.env,
+  authorize,
+  relayOverview: adminRelayOverview,
+  desktopOverview: adminDesktopOverview,
+  serverOverview: adminServerOverview,
+  kickRoom: adminKickRoom,
+})
+
+const handleRequest = (request, response) => {
   let pathname = '/'
   try {
     pathname = new URL(request.url || '/', 'http://pilot.local').pathname
@@ -1001,6 +1556,7 @@ const server = createServer((request, response) => {
         rooms: capacityStats.evictedRooms,
         sockets: capacityStats.evictedSockets,
       },
+      tunnels: tunnel.summary(),
       policy: {
         maxFrameBytes: MAX_FRAME_BYTES,
         roomMiBPerMinute: ROOM_BYTES_PER_WINDOW ? Math.round(ROOM_BYTES_PER_WINDOW / 1024 / 1024) : 0,
@@ -1024,9 +1580,35 @@ const server = createServer((request, response) => {
     })
     return
   }
+  // 中继器控制台：页面本身是静态 HTML，不含任何数据；数据接口要管理令牌。
+  if (request.method === 'GET' && (pathname === '/console' || pathname === '/console/')) {
+    const html = tunnel.consolePage()
+    if (!html) {
+      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end('console.html is missing next to server.mjs')
+      return
+    }
+    response.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': Buffer.byteLength(html),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    })
+    response.end(html)
+    return
+  }
+  if (pathname.startsWith('/admin/api/')) {
+    void tunnel.handleAdmin(request, response, pathname)
+    return
+  }
+
   response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
   response.end('Not found')
-})
+}
+
+// 同一个请求处理函数，配了证书走 https，没配走 http；WebSocket 升级两种都支持。
+const server = TLS ? createHttpsServer(TLS.options, handleRequest) : createHttpServer(handleRequest)
 
 const wss = new WebSocketServer({
   noServer: true,
@@ -1035,18 +1617,40 @@ const wss = new WebSocketServer({
   clientTracking: true,
 })
 
+// 内网穿透通道的 WebSocket：只走自己的 TUNNEL_WS_PATH（默认 /tunnel），
+// 不再挂在房间通道 WS_PATH 上，也不保留 `WS_PATH?role=tunnel` 的旧入口。
+const tunnelWss = new WebSocketServer({
+  noServer: true,
+  perMessageDeflate: false,
+  maxPayload: tunnel.maxPayload,
+  clientTracking: false,
+})
+
 server.on('upgrade', (request, socket, head) => {
   let pathname = ''
+  let role = ''
   try {
-    pathname = new URL(request.url || '/', 'http://pilot.local').pathname
+    const url = new URL(request.url || '/', 'http://pilot.local')
+    pathname = url.pathname
+    role = url.searchParams.get('role') || ''
   } catch {
     socket.destroy()
     return
   }
-  if (pathname !== WS_PATH) {
+  if (pathname !== WS_PATH && pathname !== DESKTOP_WS_PATH && pathname !== TUNNEL_WS_PATH) {
     socket.destroy()
     return
   }
+  // 三条通道各走各的入口：/desktop 是远程桌面通道，/tunnel 是穿透通道，
+  // 其余（WS_PATH）是手机连接电脑的房间通道。
+  // 旧版客户端仍会把穿透 / 远程桌面塞进房间通道（`WS_PATH?role=tunnel|desktop`），
+  // 这里明确回 400：两类连接必须各自走独立入口，不能借原中继通道。
+  if (pathname === WS_PATH && (role === 'tunnel' || role === 'desktop')) {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    return
+  }
+  const tunnelLane = pathname === TUNNEL_WS_PATH
+  const desktopLane = pathname === DESKTOP_WS_PATH
   const ip = clientIp(request)
   if (BLOCKED_IPS.has(ip)) {
     socket.destroy()
@@ -1075,18 +1679,32 @@ server.on('upgrade', (request, socket, head) => {
   socket.once('close', () => {
     if (!upgraded) releaseIpSlot(ip)
   })
+  if (tunnelLane) {
+    tunnelWss.handleUpgrade(request, socket, head, (ws) => {
+      upgraded = true
+      ws.clientIp = ip
+      ws.on('close', () => releaseSocketSlot(ws))
+      tunnel.handleConnection(ws, ip)
+    })
+    return
+  }
   wss.handleUpgrade(request, socket, head, (ws) => {
     upgraded = true
     ws.clientIp = ip
+    ws.lane = desktopLane ? 'desktop' : 'relay'
     wss.emit('connection', ws, request)
   })
 })
 
-wss.on('connection', (socket) => {
+wss.on('connection', (socket, request) => {
   socket.isAlive = true
   socket.missedHeartbeats = 0
   socket.authed = false
-  socket.lastActiveAt = Date.now()
+  socket.connectedAt = Date.now()
+  socket.lastActiveAt = socket.connectedAt
+  // 控制台展示设备型号用：客户端在 relay.hello 里报的 device 覆盖它。
+  socket.userAgent = String(request?.headers?.['user-agent'] || '').slice(0, 300)
+  socket.device = null
   if (AUTH_TIMEOUT_MS) {
     socket.authTimer = setTimeout(() => {
       if (socket.authed) return
@@ -1155,6 +1773,7 @@ heartbeat.unref?.()
 function shutdown(signal) {
   console.log(`pilot-connector shutting down (${signal})`)
   clearInterval(heartbeat)
+  tunnel.close()
   for (const socket of wss.clients) {
     try {
       socket.close(1001, 'server shutting down')
@@ -1169,8 +1788,40 @@ function shutdown(signal) {
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT', () => shutdown('SIGINT'))
 
+// 续期后不用重启进程：重新读一遍证书文件并热替换，已建立的连接不受影响。
+// 安装脚本的 certbot 续期钩子就是拷完新证书再 `systemctl reload`（等于发 SIGHUP）。
+process.on('SIGHUP', () => {
+  if (!TLS) return
+  try {
+    const next = loadTls(process.env)
+    if (!next) throw new Error('TLS_CERT_FILE / TLS_CERT 已被清空')
+    server.setSecureContext(next.options)
+    TLS = next
+    console.log(`pilot-connector tls certificate reloaded: ${next.source}`)
+  } catch (error) {
+    console.error(`pilot-connector tls reload failed, keeping the previous certificate: ${error.message}`)
+  }
+})
+
 server.listen(PORT, BIND, () => {
-  console.log(`pilot-connector listening on ${BIND}:${PORT}${WS_PATH}`)
+  console.log(`pilot-connector listening on ${BIND}:${PORT}${WS_PATH}${TLS ? ' (tls)' : ''}`)
+  // 三条通道的入口各报一行：部署时对着 nginx 的 location 逐条对。
+  console.log(
+    `pilot-connector lanes relay=${WS_PATH} desktop=${DESKTOP_WS_PATH} tunnel=${TUNNEL_WS_PATH}`
+  )
+  if (TLS) {
+    console.log(`pilot-connector tls enabled source=${TLS.source}`)
+  } else {
+    console.log(
+      'pilot-connector tls disabled: serving plain http; set TLS_CERT_FILE/TLS_KEY_FILE ' +
+        '(or TLS_CERT/TLS_KEY) to terminate https/wss directly without a reverse proxy'
+    )
+  }
+  console.log(
+    `pilot-connector desktop policy msg=${DESKTOP_MAX_MESSAGES_PER_MINUTE || 'off'} ` +
+      `room=${DESKTOP_ROOM_BYTES_PER_WINDOW ? Math.round(DESKTOP_ROOM_BYTES_PER_WINDOW / 1024 / 1024) + 'MiB/min' : 'off'} ` +
+      `source=${DESKTOP_IP_BYTES_PER_WINDOW ? Math.round(DESKTOP_IP_BYTES_PER_WINDOW / 1024 / 1024) + 'MiB/min' : 'off'}`
+  )
   console.log(`pilot-connector ${describeCapacity(CAPACITY)}`)
   console.log(
     `pilot-connector policy frame=${Math.round(MAX_FRAME_BYTES / 1024)}KiB ` +
@@ -1189,4 +1840,17 @@ server.listen(PORT, BIND, () => {
       `  注意：MAX_CONNECTIONS_PER_IP=${CAPACITY.requestedPerIp} 超过房间上限，已夹到 ${CAPACITY.maxPerIp}`
     )
   }
+  const tunnelPolicy = tunnel.policy()
+  console.log(
+    `pilot-connector tunnel ports=${tunnelPolicy.portRange[0]}-${tunnelPolicy.portRange[1]} ` +
+      `bind=${tunnelPolicy.publicBind} ` +
+      `domain=${tunnelPolicy.publicHost || '(未设置 TUNNEL_PUBLIC_HOST)'} ` +
+      `channel=${tunnelPolicy.channelMiBPerMinute ? tunnelPolicy.channelMiBPerMinute + 'MiB/min' : 'off'} ` +
+      `state=${tunnelPolicy.stateFile}`
+  )
+  console.log(
+    tunnelPolicy.adminConfigured
+      ? 'pilot-connector console enabled at /console (RELAY_ADMIN_TOKEN)'
+      : 'pilot-connector console disabled: RELAY_ADMIN_TOKEN is not set'
+  )
 })

@@ -16,6 +16,104 @@ Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/). Every entry needs Node.js >= 22.12.
 
+## [0.7.4] - 2026-12-30
+
+### Added
+
+- **The public access domain is chosen by whoever deploys the relay**: the new `TUNNEL_PUBLIC_HOST`
+  environment variable (comma or space separated, several allowed; `https://…/` and `:port` forms are
+  tolerated) takes your own public domain. The self-signed certificate SAN picks these domains up, the
+  console's policy line names the public domain, and hovering a port number shows the assembled public
+  URL. When unset, the console falls back to the page hostname and the certificate SAN only carries the
+  local host name and LAN IPv4. Neither the relay nor the plugin hard-codes any domain.
+
+### Fixed
+
+- **An explicitly configured certificate that cannot be read no longer falls back to a self-signed
+  one**: with `TUNNEL_TLS_CERT_FILE` / `TUNNEL_TLS_KEY_FILE` set but missing or not valid PEM, that port
+  reports a `tls-cert-failed:…` error instead of quietly substituting a generated certificate, and
+  nothing is written to the path you pointed at.
+- **A renewed certificate now reaches already-listening https ports**: every `TUNNEL_TLS_RELOAD_MS`
+  (default 60s) the mtime+size of the certificate files is compared; a change re-reads them and calls
+  `setSecureContext` on the live ports, with no relay restart.
+- `tls-cert` errors are retried on the heartbeat: once the certificate is synced into place, the next
+  heartbeat binds the port again, no manual reconnect needed.
+
+### Changed
+
+- The self-signed certificate SAN now includes the domains from `TUNNEL_PUBLIC_HOST` and `TUNNEL_TLS_DNS`
+  in addition to the local host name and IPv4 addresses.
+
+## [0.7.3] - 2026-12-29
+
+### Added
+
+- **Tunnel ports can be served over http or https**: the client sends `tls` (`https` / `http`) on every
+  port entry in `tunnel.hello`; the relay terminates TLS on `https` ports and keeps plain TCP for
+  `http` ports. No certificate to prepare: on first use for an https port the relay generates a
+  self-signed certificate (RSA 2048, SHA-256, SAN with `localhost`, the host name and local IPv4
+  addresses) and stores it in `tunnel-tls/self-signed.crt|key` beside the state file, reusing it on
+  restart. Point `TUNNEL_TLS_CERT_FILE` / `TUNNEL_TLS_KEY_FILE` at your own PEM files, or change the
+  SAN with `TUNNEL_TLS_DNS` / `TUNNEL_TLS_IP`. Flipping a public port between http and https reopens
+  the listener without restarting the relay. Older clients that omit `tls` are treated as `http`.
+- **The bundled "内网穿透" plugin gained an "开启 https" switch**: when ticked every tunnel address is
+  served over `https://`; append `@https` or `@http` to one entry to override it per port, combinable
+  with `@独立` and separated by spaces (for example `21083=22@独立 https`).
+- **The "pending" and "ports" tables in `/console` now carry a protocol column**, and the desktop
+  tunnel status panel labels each port http / https and notes the self-signed certificate.
+- Against an older relay that ignores `tls`, the plugin says so in the port status instead of
+  leaving the user to believe the traffic is encrypted.
+
+## [0.7.2] - 2026-12-28
+
+### Fixed
+
+- **The relay crashed on startup where interface addresses are unavailable**: `os.networkInterfaces()`
+  throws `uv_interface_addresses returned Unknown system error` on some containers / cloud hosts, and
+  0.7.1 called it at module top level, so the process exited immediately. A failed lookup now just
+  leaves the address empty and no longer affects startup.
+- **The public IP stayed empty on hosts in mainland China**: the default probe endpoint changed from
+  `api.ipify.org` (often unreachable there) to trying `ip.3322.net`, `myip.ipip.net` and `ifconfig.me`
+  in turn, with `api.ipify.org` as the overseas fallback. `RELAY_PUBLIC_IP_PROBE_URL` still pins a
+  single endpoint.
+
+## [0.7.1] - 2026-12-28
+
+### Added
+
+- **Every connection in `/console` now shows the device model, IP address, when the connection was
+  created and how long it has been up.** Clients report `device: { model, platform, system, app }`
+  inside `relay.hello`: Pilot Link sends brand + model, OS version and its app version, the desktop
+  sends its hostname, OS and Pilot version. Older clients that send nothing still get a model parsed
+  from the WebSocket `User-Agent` (Android WebView / iPhone). The relay only treats these fields as
+  display text, never for authentication, and strips control characters before showing them.
+- **New「relay host」cards in the console**: public IP (with how it was obtained), version, uptime,
+  plus host OS / kernel / architecture / CPU / total memory / Node version. Set `RELAY_PUBLIC_IP` to
+  pin the public address; otherwise the relay probes it once at startup (or falls back to the
+  interface address).
+- Tunnel channel view now also lists the source IP, connection creation time and total connection
+  time of each channel.
+
+## [0.7.0] - 2026-12-28
+
+### Added
+
+- **Built-in TLS termination (`tls.mjs`)**: set `TLS_CERT_FILE` / `TLS_KEY_FILE` (or the inline
+  `TLS_CERT` / `TLS_KEY` pair) and the relay itself listens on 443 for https / wss://, defaulting to
+  `BIND=0.0.0.0` and `PORT=443` — **no nginx required**. Without a certificate nothing changes (plain
+  HTTP on `127.0.0.1:8787`, still fine behind a reverse proxy). Setting only half refuses to start.
+- `SIGHUP` (`systemctl reload pilot-connector`) re-reads the certificate and swaps it in place, so a
+  renewal does not drop established connections.
+- `install.sh`: `--domain` + `--email` now installs certbot only, gets the certificate over HTTP-01 and
+  lets the relay terminate TLS itself; nginx is no longer installed. New `--tls-cert` / `--tls-key` /
+  `--tls-ca` for an existing certificate. Renewals run
+  `/etc/letsencrypt/renewal-hooks/deploy/pilot-connector.sh`, which copies the new files and reloads.
+  `--no-nginx` is still accepted (nginx is no longer installed by default) for old command lines.
+- `install.ps1`: new `-TlsCert` / `-TlsKey`; with a certificate it defaults to port 443 and health-checks
+  over https.
+- The packaging script now ships `tunnel.mjs`, `console.html` and `tls.mjs`: the first two are imported
+  directly by `server.mjs` yet were missing from the archive, so a fresh install crashed on start.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added
